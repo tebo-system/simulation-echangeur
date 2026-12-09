@@ -239,6 +239,117 @@ class FluidState:
             return one(float(h))
         return np.vectorize(one)(h)
 
+    def density_from_enthalpy(self, h_Jkg: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
+        """Masse volumique ρ(P,h) [kg/m³] : vapeur / homogène diphasique / liquide.
+
+        Diphasique : modèle homogène ``1/ρ = x/ρ_g + (1−x)/ρ_f`` (équivalent
+        CoolProp ``D(P,H)`` sur le dôme).
+        """
+        h = np.asarray(h_Jkg, dtype=float)
+        sat_h = self.saturation_enthalpies()
+
+        if self.backend != "CoolProp":
+            out = np.full_like(h, RHO_REF_FALLBACK, dtype=float)
+            return float(out) if out.ndim == 0 else out
+
+        from CoolProp.CoolProp import PropsSI
+
+        if sat_h is None:
+            def one_mono(hi: float) -> float:
+                try:
+                    return float(
+                        PropsSI(
+                            "D",
+                            "P",
+                            self.pressure_Pa,
+                            "H",
+                            float(hi),
+                            self.coolprop_name,
+                        )
+                    )
+                except Exception:
+                    return RHO_REF_FALLBACK
+
+            if h.ndim == 0:
+                return one_mono(float(h))
+            return np.vectorize(one_mono)(h)
+
+        h_f, h_g = sat_h
+        try:
+            rho_f = float(
+                PropsSI("D", "P", self.pressure_Pa, "Q", 0, self.coolprop_name)
+            )
+            rho_g = float(
+                PropsSI("D", "P", self.pressure_Pa, "Q", 1, self.coolprop_name)
+            )
+        except Exception:
+            out = np.full_like(h, RHO_REF_FALLBACK, dtype=float)
+            return float(out) if out.ndim == 0 else out
+
+        eps_h = max(1e-3, 1e-9 * max(abs(h_f), abs(h_g), 1.0))
+
+        def one(hi: float) -> float:
+            if h_f - eps_h <= hi <= h_g + eps_h:
+                x = float(np.clip((hi - h_f) / max(h_g - h_f, 1e-9), 0.0, 1.0))
+                return 1.0 / (x / max(rho_g, 1e-9) + (1.0 - x) / max(rho_f, 1e-9))
+            try:
+                return float(
+                    PropsSI(
+                        "D",
+                        "P",
+                        self.pressure_Pa,
+                        "H",
+                        float(hi),
+                        self.coolprop_name,
+                    )
+                )
+            except Exception:
+                return rho_g if hi > h_g else rho_f
+
+        if h.ndim == 0:
+            return one(float(h))
+        return np.vectorize(one)(h)
+
+    def transport_from_enthalpy(self, h_Jkg: float) -> Tuple[float, float, float]:
+        """(μ [Pa·s], k [W/(m·K)], Pr) à (P,h) — McAdams en diphasique."""
+        if self.backend != "CoolProp":
+            return MU_REF_FALLBACK, K_REF_FALLBACK, PR_REF_FALLBACK
+        from CoolProp.CoolProp import PropsSI
+
+        sat_h = self.saturation_enthalpies()
+        h = float(h_Jkg)
+
+        def _props_QH(Q: Optional[float] = None, H: Optional[float] = None) -> Tuple[float, float, float]:
+            if Q is not None:
+                args = ("P", self.pressure_Pa, "Q", float(Q), self.coolprop_name)
+            else:
+                args = ("P", self.pressure_Pa, "H", float(H), self.coolprop_name)
+            mu = float(PropsSI("V", *args))
+            k = float(PropsSI("L", *args))
+            try:
+                cp = float(PropsSI("Cpmass", *args))
+                Pr = max(cp * mu / max(k, 1e-12), 1e-6)
+            except Exception:
+                Pr = PR_REF_FALLBACK
+            return mu, k, Pr
+
+        try:
+            if sat_h is not None:
+                h_f, h_g = sat_h
+                eps_h = max(1e-3, 1e-9 * max(abs(h_f), abs(h_g), 1.0))
+                if h_f - eps_h <= h <= h_g + eps_h:
+                    x = float(np.clip((h - h_f) / max(h_g - h_f, 1e-9), 0.0, 1.0))
+                    mu_f, k_f, Pr_f = _props_QH(Q=0.0)
+                    mu_g, k_g, Pr_g = _props_QH(Q=1.0)
+                    # McAdams : 1/μ = x/μ_g + (1−x)/μ_f
+                    mu = 1.0 / (x / max(mu_g, 1e-12) + (1.0 - x) / max(mu_f, 1e-12))
+                    k = x * k_g + (1.0 - x) * k_f
+                    Pr = x * Pr_g + (1.0 - x) * Pr_f
+                    return float(mu), float(k), float(max(Pr, 1e-6))
+            return _props_QH(H=h)
+        except Exception:
+            return MU_REF_FALLBACK, K_REF_FALLBACK, PR_REF_FALLBACK
+
     def isobar_enthalpy_curve(
         self, T_min_C: float, T_max_C: float, n: int = 200
     ) -> Tuple[np.ndarray, np.ndarray]:
@@ -477,11 +588,21 @@ TUBE_PITCH_M = 0.02
 FIN_PITCH_M = 0.002
 FIN_THICKNESS_M = 0.0001
 TUBE_OD_M = 0.005  # Ø extérieur tube (hypothèse documentée)
+TUBE_WALL_M = 0.0005  # épaisseur paroi tube (hypothèse) → D_i = D_o − 2 e
 # Ondulation : amplitude ~0.4 mm, facteur d'aire développée dans [1.1, 1.3]
 CORRUGATION_AMPLITUDE_M = 0.0004
 CORRUGATION_AREA_FACTOR = 1.20
 # Majoration h côté air (ailettes ondulées / Kays–London compact)
 CORRUGATION_HT_FACTOR = 1.45
+# Côté tube : contact / séjour — plus lent → plus d'échange (facteur sur ha_tube)
+REF_CONTACT_EXPONENT = 0.5
+REF_CONTACT_FACTOR_MIN = 0.35
+REF_CONTACT_FACTOR_MAX = 3.0
+# Secours mono-phasique si CoolProp absent
+RHO_REF_FALLBACK = 40.0  # kg/m³
+MU_REF_FALLBACK = 1.2e-5  # Pa·s
+K_REF_FALLBACK = 0.025  # W/(m·K)
+PR_REF_FALLBACK = 0.8
 
 # Propriétés air (ordre 0–20 °C) pour corrélation convective
 K_AIR = 0.0257  # W/(m·K)
@@ -501,6 +622,7 @@ class FinGeometry:
     fin_pitch_m: float = FIN_PITCH_M
     fin_thickness_m: float = FIN_THICKNESS_M
     tube_od_m: float = TUBE_OD_M
+    tube_wall_m: float = TUBE_WALL_M
     corrugation_amplitude_m: float = CORRUGATION_AMPLITUDE_M
     corrugation_area_factor: float = CORRUGATION_AREA_FACTOR
     corrugation_ht_factor: float = CORRUGATION_HT_FACTOR
@@ -516,6 +638,8 @@ class FinGeometry:
             raise ValueError("corrugation_area_factor typiquement dans [1.1, 1.3]")
         if self.tube_od_m <= 0 or self.tube_od_m >= self.tube_pitch_m:
             raise ValueError("0 < tube_od < tube_pitch requis")
+        if self.tube_wall_m <= 0 or 2.0 * self.tube_wall_m >= self.tube_od_m:
+            raise ValueError("0 < 2·tube_wall < tube_od requis")
 
     @property
     def n_fins(self) -> float:
@@ -526,6 +650,21 @@ class FinGeometry:
     def n_tubes(self) -> float:
         """Nombre de tubes par cellule (largeur / pas de tube)."""
         return self.cell_width_m / self.tube_pitch_m
+
+    @property
+    def tube_id_m(self) -> float:
+        """Ø intérieur tube [m]."""
+        return max(self.tube_od_m - 2.0 * self.tube_wall_m, 1e-6)
+
+    @property
+    def tube_inner_area_m2(self) -> float:
+        """Section intérieure d'un tube [m²]."""
+        return math.pi * self.tube_id_m**2 / 4.0
+
+    @property
+    def tube_inner_surface_per_cell_m2(self) -> float:
+        """Surface intérieure d'échange par cellule (1 tube × L=depth) [m²]."""
+        return math.pi * self.tube_id_m * self.depth_m
 
     @property
     def fin_spacing_m(self) -> float:
@@ -638,6 +777,136 @@ def air_side_ht_from_geometry(
         D_h=float(D_h),
         assumptions=assumptions,
     )
+
+
+@dataclass
+class RefrigerantSideCellResult:
+    """Vitesse / séjour / h tube et ha effectif pour une cellule du serpentin."""
+
+    rho: float
+    """ρ(P,h) [kg/m³]."""
+    u: float
+    """Vitesse moyenne tube u = ṁ/(ρ A_i) [m/s]."""
+    tau: float
+    """Temps de séjour / contact τ = L_cell/u [s]."""
+    h_i: float
+    """Coefficient de convection côté frigorigène [W/(m²·K)]."""
+    ha_ref: float
+    """Conductance tube h_i·A_i [W/K] (avant facteur de contact)."""
+    contact_factor: float
+    """Facteur séjour (>1 si plus lent que la référence vapeur)."""
+    ha_eff: float
+    """Conductance cellule effective [W/K] : série air + tube×contact."""
+    Re: float
+    Nu: float
+    phase: str
+    """\"vapor\" | \"two-phase\" | \"liquid\" | \"unknown\"."""
+
+
+def refrigerant_phase_label(fluid: FluidState, h_Jkg: float) -> str:
+    sat_h = fluid.saturation_enthalpies()
+    if sat_h is None:
+        return "unknown"
+    h_f, h_g = sat_h
+    eps_h = max(1e-3, 1e-9 * max(abs(h_f), abs(h_g), 1.0))
+    h = float(h_Jkg)
+    if h > h_g + eps_h:
+        return "vapor"
+    if h < h_f - eps_h:
+        return "liquid"
+    return "two-phase"
+
+
+def contact_time_factor(
+    tau: float,
+    tau_ref: float,
+    *,
+    exponent: float = REF_CONTACT_EXPONENT,
+    f_min: float = REF_CONTACT_FACTOR_MIN,
+    f_max: float = REF_CONTACT_FACTOR_MAX,
+) -> float:
+    """Plus lent (τ ↑) → plus d'échange : f = clip((τ/τ_ref)^n)."""
+    ratio = float(tau) / max(float(tau_ref), 1e-12)
+    return float(np.clip(ratio**exponent, f_min, f_max))
+
+
+def combine_air_and_refrigerant_ha(ha_air: float, ha_tube: float) -> float:
+    """Série thermique : 1/ha_eff = 1/ha_air + 1/ha_tube (ha_air conservé)."""
+    if ha_air <= 0.0:
+        return 0.0
+    if ha_tube <= 0.0:
+        return 0.0
+    return float(1.0 / (1.0 / ha_air + 1.0 / ha_tube))
+
+
+def refrigerant_side_cell(
+    fluid: FluidState,
+    h_Jkg: float,
+    m_dot: float,
+    ha_air: float,
+    fin: FinGeometry,
+    *,
+    tau_ref: float,
+) -> RefrigerantSideCellResult:
+    """ρ(P,h) → u → τ → h_i → ha_eff (air ha en série, contact amplifie le tube).
+
+    ṁ constant ; A_i et L_cell = profondeur tube (axe ailettes).
+    """
+    m_dot = max(float(m_dot), 1e-12)
+    rho = max(float(fluid.density_from_enthalpy(h_Jkg)), 1e-9)
+    A_c = max(fin.tube_inner_area_m2, 1e-12)
+    L = max(fin.depth_m, 1e-12)
+    A_i = max(fin.tube_inner_surface_per_cell_m2, 1e-12)
+    D_i = max(fin.tube_id_m, 1e-6)
+
+    u = m_dot / (rho * A_c)
+    tau = L / max(u, 1e-12)
+    mu, k, Pr = fluid.transport_from_enthalpy(h_Jkg)
+    Re = rho * u * D_i / max(mu, 1e-12)
+    Re_eff = max(Re, 1.0)
+    # Refroidissement du fluide dans le tube (n=0.3)
+    Nu = 0.023 * (Re_eff**0.8) * (max(Pr, 1e-6) ** 0.3)
+    h_i = Nu * k / D_i
+    ha_ref = h_i * A_i
+    f_c = contact_time_factor(tau, tau_ref)
+    ha_tube = ha_ref * f_c
+    ha_eff = combine_air_and_refrigerant_ha(ha_air, ha_tube)
+    return RefrigerantSideCellResult(
+        rho=float(rho),
+        u=float(u),
+        tau=float(tau),
+        h_i=float(h_i),
+        ha_ref=float(ha_ref),
+        contact_factor=float(f_c),
+        ha_eff=float(ha_eff),
+        Re=float(Re),
+        Nu=float(Nu),
+        phase=refrigerant_phase_label(fluid, h_Jkg),
+    )
+
+
+def vapor_reference_residence(
+    fluid: FluidState, m_dot: float, fin: FinGeometry
+) -> float:
+    """τ de référence = séjour à densité vapeur saturée (ou ρ fallback)."""
+    m_dot = max(float(m_dot), 1e-12)
+    A_c = max(fin.tube_inner_area_m2, 1e-12)
+    L = max(fin.depth_m, 1e-12)
+    rho_v = RHO_REF_FALLBACK
+    sat_h = fluid.saturation_enthalpies()
+    if sat_h is not None and fluid.backend == "CoolProp":
+        try:
+            from CoolProp.CoolProp import PropsSI
+
+            rho_v = float(
+                PropsSI("D", "P", fluid.pressure_Pa, "Q", 1, fluid.coolprop_name)
+            )
+        except Exception:
+            rho_v = float(fluid.density_from_enthalpy(sat_h[1]))
+    elif sat_h is not None:
+        rho_v = float(fluid.density_from_enthalpy(sat_h[1]))
+    u_v = m_dot / (max(rho_v, 1e-9) * A_c)
+    return L / max(u_v, 1e-12)
 
 
 def default_heat_transfer_params(
@@ -879,6 +1148,21 @@ class SimulationResult:
     """Enthalpie frigorigène [J/kg] par cellule E1 (même indexation que T_ref_e1)."""
     h_ref_e2: np.ndarray
     """Enthalpie frigorigène [J/kg] par cellule E2 (même indexation que T_ref_e2)."""
+    rho_ref_e1: np.ndarray
+    """ρ(P,h) [kg/m³] par cellule E1."""
+    rho_ref_e2: np.ndarray
+    u_ref_e1: np.ndarray
+    """Vitesse frigorigène u=ṁ/(ρ A_i) [m/s] par cellule E1."""
+    u_ref_e2: np.ndarray
+    tau_ref_e1: np.ndarray
+    """Temps de séjour / contact τ=L/u [s] par cellule E1."""
+    tau_ref_e2: np.ndarray
+    h_i_e1: np.ndarray
+    """h convection côté frigorigène [W/(m²·K)] E1."""
+    h_i_e2: np.ndarray
+    ha_eff_e1: np.ndarray
+    """ha effectif cellule [W/K] (série air + tube×contact) E1."""
+    ha_eff_e2: np.ndarray
 
     @property
     def T_mean(self) -> np.ndarray:
@@ -1150,10 +1434,12 @@ def _solve_air_given_T_ref(
     cells: List[Cell],
     index: Dict[Cell, int],
     T_ref_vec: np.ndarray,
+    ha_cell: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Résout le champ air (linéaire) à T_ref fixé par cellule.
 
     F1=0 : cellules E2 figées à Tin_F1 (pas de débit → pas de bilan C·ΔT).
+    Si ``ha_cell`` est fourni, conductance locale par cellule (sinon ha_e1/ha_e2).
     """
     n = len(cells)
     A = lil_matrix((n, n), dtype=float)
@@ -1170,13 +1456,16 @@ def _solve_air_given_T_ref(
         ex, col, row = cell
         ia = index[cell]
         tr = float(T_ref_vec[ia])
+        if ha_cell is not None:
+            ha = float(ha_cell[ia])
+        else:
+            ha = _ha_for_cell(ex, ha_e2, ha_e1)
         if ex == E2:
             if f1_cut:
                 # Pas de ventilation : T_air E2 = Tin_F1 (informatif) ; ha_e2=0 côté ref
                 A[ia, ia] = 1.0
                 b[ia] = air.T_F1_in
                 continue
-            ha = ha_e2
             A[ia, ia] = Ca1 + ha
             b[ia] = ha * tr
             if row == 0:
@@ -1184,7 +1473,6 @@ def _solve_air_given_T_ref(
             else:
                 A[ia, index[(E2, col, row - 1)]] -= Ca1
         else:
-            ha = ha_e1
             A[ia, ia] = Ca3 + ha
             b[ia] = ha * tr
             if row == bottom:
@@ -1220,6 +1508,8 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     b = np.zeros(2 * n, dtype=float)
 
     ha_e2, ha_e1, _d2, _d1 = resolve_exchanger_ha(config)
+    fin = config.fin_geometry
+    tau_ref = vapor_reference_residence(fluid, ref.mass_flow, fin)
     Ca1 = air.C_F1 / geom.e2_cols if geom.e2_cols else 0.0
     Ca3 = air.C_F3 / geom.e1_cols if geom.e1_cols else 0.0
     bottom = geom.n_rows - 1
@@ -1238,7 +1528,7 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     if set(path) != set(cells):
         raise RuntimeError("Serpentin incohérent avec la géométrie")
 
-    # Amorçage : système linéaire cp-only (air + frigorigène)
+    # Amorçage : système linéaire cp-only (air + frigorigène), ha air seul
     for cell in cells:
         ex, col, row = cell
         ia, ir = ka(cell), kr(cell)
@@ -1283,33 +1573,60 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     T_air_vec = np.asarray(x[:n], dtype=float)
     T_ref_vec = np.asarray(x[n:], dtype=float)
 
-    # --- Correction enthalpie / titre : T = T(h,P) avec palier Tsat ---
+    # --- Boucle cellules : ρ(P,h) → u → τ → h_i → ha_eff ; bilan h / Tsat ---
     h_in = float(fluid.enthalpy(ref.T_in))
     h_cell = np.full(n, h_in, dtype=float)
+    ha_eff_vec = np.zeros(n, dtype=float)
+    rho_vec = np.zeros(n, dtype=float)
+    u_vec = np.zeros(n, dtype=float)
+    tau_vec = np.zeros(n, dtype=float)
+    h_i_vec = np.zeros(n, dtype=float)
     max_iter = 40
     tol = 1e-4
     for _ in range(max_iter):
         T_ref_prev = T_ref_vec.copy()
         h_prev = h_in
+        # Marche claire le long du serpentin (une cellule après l'autre)
         for cell in path:
             k = index[cell]
-            ha = _ha_for_cell(cell[0], ha_e2, ha_e1)
-            if ha <= 0.0:
-                # Adiabatique (E2 si F1=0) : h et T inchangés
+            ha_air = _ha_for_cell(cell[0], ha_e2, ha_e1)
+            if ha_air <= 0.0:
+                # Adiabatique (E2 si F1=0) : pas d'échange, vitesse informative
+                side = refrigerant_side_cell(
+                    fluid, h_prev, ref.mass_flow, ha_air=0.0, fin=fin, tau_ref=tau_ref
+                )
                 h_cell[k] = h_prev
                 T_ref_vec[k] = float(fluid.temperature_from_enthalpy(h_prev))
+                ha_eff_vec[k] = 0.0
             else:
+                side = refrigerant_side_cell(
+                    fluid,
+                    h_prev,
+                    ref.mass_flow,
+                    ha_air=ha_air,
+                    fin=fin,
+                    tau_ref=tau_ref,
+                )
                 h_out, T_out = _solve_cell_outlet_state(
-                    fluid, h_prev, float(T_air_vec[k]), ha, ref.mass_flow
+                    fluid,
+                    h_prev,
+                    float(T_air_vec[k]),
+                    side.ha_eff,
+                    ref.mass_flow,
                 )
                 h_cell[k] = h_out
                 T_ref_vec[k] = T_out
+                ha_eff_vec[k] = side.ha_eff
                 h_prev = h_out
-                continue
-            h_prev = h_cell[k]
+            rho_vec[k] = side.rho
+            u_vec[k] = side.u
+            tau_vec[k] = side.tau
+            h_i_vec[k] = side.h_i
+            if ha_air <= 0.0:
+                h_prev = h_cell[k]
 
         T_air_vec = _solve_air_given_T_ref(
-            geom, air, ha_e2, ha_e1, cells, index, T_ref_vec
+            geom, air, ha_e2, ha_e1, cells, index, T_ref_vec, ha_cell=ha_eff_vec
         )
         err = float(np.max(np.abs(T_ref_vec - T_ref_prev)))
         if err < tol:
@@ -1323,21 +1640,42 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     T_ref_e2 = np.zeros_like(T_air_e2)
     h_ref_e1 = np.zeros_like(T_air_e1)
     h_ref_e2 = np.zeros_like(T_air_e2)
+    rho_ref_e1 = np.zeros_like(T_air_e1)
+    rho_ref_e2 = np.zeros_like(T_air_e2)
+    u_ref_e1 = np.zeros_like(T_air_e1)
+    u_ref_e2 = np.zeros_like(T_air_e2)
+    tau_ref_e1 = np.zeros_like(T_air_e1)
+    tau_ref_e2 = np.zeros_like(T_air_e2)
+    h_i_e1 = np.zeros_like(T_air_e1)
+    h_i_e2 = np.zeros_like(T_air_e2)
+    ha_eff_e1 = np.zeros_like(T_air_e1)
+    ha_eff_e2 = np.zeros_like(T_air_e2)
 
     for cell, ta, tr in zip(cells, T_air_vec, T_ref_vec):
         gcol, grow = geom.to_global(cell)
         T_air_plot[grow, gcol] = ta
         T_ref_plot[grow, gcol] = tr
         ex, col, row = cell
-        hk = float(h_cell[index[cell]])
+        k = index[cell]
+        hk = float(h_cell[k])
         if ex == E1:
             T_air_e1[row, col] = ta
             T_ref_e1[row, col] = tr
             h_ref_e1[row, col] = hk
+            rho_ref_e1[row, col] = rho_vec[k]
+            u_ref_e1[row, col] = u_vec[k]
+            tau_ref_e1[row, col] = tau_vec[k]
+            h_i_e1[row, col] = h_i_vec[k]
+            ha_eff_e1[row, col] = ha_eff_vec[k]
         else:
             T_air_e2[row, col] = ta
             T_ref_e2[row, col] = tr
             h_ref_e2[row, col] = hk
+            rho_ref_e2[row, col] = rho_vec[k]
+            u_ref_e2[row, col] = u_vec[k]
+            tau_ref_e2[row, col] = tau_vec[k]
+            h_i_e2[row, col] = h_i_vec[k]
+            ha_eff_e2[row, col] = ha_eff_vec[k]
 
     if f1_cut:
         T_F1_out = float(air.T_F1_in)
@@ -1352,10 +1690,11 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     Q_cells = 0.0
     for cell in path:
         k = index[cell]
-        ha = _ha_for_cell(cell[0], ha_e2, ha_e1)
-        Q_cells += ha * (float(T_ref_vec[k]) - float(T_air_vec[k]))
+        Q_cells += float(ha_eff_vec[k]) * (
+            float(T_ref_vec[k]) - float(T_air_vec[k])
+        )
     Q_ref_W = float(Q_cells)
-    Q_method = "energy_balance_h_quality"
+    Q_method = "energy_balance_h_quality_velocity"
     Q_air_W = air.C_F1 * (T_F1_out - air.T_F1_in) + air.C_F3 * (T_F3_out - T_F3_in)
 
     return SimulationResult(
@@ -1382,6 +1721,16 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
         T_ref_e2=T_ref_e2,
         h_ref_e1=h_ref_e1,
         h_ref_e2=h_ref_e2,
+        rho_ref_e1=rho_ref_e1,
+        rho_ref_e2=rho_ref_e2,
+        u_ref_e1=u_ref_e1,
+        u_ref_e2=u_ref_e2,
+        tau_ref_e1=tau_ref_e1,
+        tau_ref_e2=tau_ref_e2,
+        h_i_e1=h_i_e1,
+        h_i_e2=h_i_e2,
+        ha_eff_e1=ha_eff_e1,
+        ha_eff_e2=ha_eff_e2,
     )
 
 

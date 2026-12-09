@@ -34,12 +34,17 @@ lignes  [ E2 4×4 ]  [ gap ]  [ E1 4×16 ]
 
 ### Modèle cellulaire
 
-Chaque cellule couple air et frigorigène par convection `h` et surface `area`.
-Amorçage linéaire (cp constant), puis itération enthalpie : bilan
-`ṁ·Δh = ha·(T(h,P)−T_air)` avec palier Tsat en diphasique. Par cellule,
-`T_ref` reste entre `T` amont et `T_air` (pas de croisement). Un réchauffage
-local le long du serpentin reste possible si `T_air` n'est pas monotone
-(parcours E1→E2). Les courbes T et T–h partagent le même état `(h,T)` solveur.
+Chaque cellule couple air et frigorigène. `ha` côté air reste dérivé de la
+géométrie (F1/E2, F3/E1). Le long du serpentin, à ṁ constant :
+
+1. `ρ(P,h)` via CoolProp (vapeur / homogène diphasique / liquide) ;
+2. vitesse `u = ṁ/(ρ·A_i)` et temps de séjour `τ = L/u` ;
+3. `h_i` tube (Dittus–Boelter) + facteur de contact (plus lent → plus d’échange) ;
+4. `ha_eff` = série `ha_air` + `h_i·A_i·f(τ)` ;
+5. bilan `ṁ·Δh = ha_eff·(T(h,P)−T_air)` avec palier Tsat.
+
+Amorçage linéaire (cp constant, `ha` air), puis itération enthalpie sur ce
+parcours cellule à cellule. `T_ref` reste entre `T` amont et `T_air`.
 
 ## Entrées / sorties configurables
 

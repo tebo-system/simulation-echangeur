@@ -604,8 +604,8 @@ def render_metrics(result: SimulationResult) -> None:
         "P frigorigène (bilan)",
         f"{o.Q_ref_W:.1f} W",
         help=(
-            "Puissance échangée côté frigorigène : Σ ha·(T_ref−T_air) "
-            "avec T_ref = T(h,P) (palier Tsat en diphasique). "
+            "Puissance échangée côté frigorigène : Σ ha_eff·(T_ref−T_air) "
+            "avec ha_eff = série (ha air + tube×contact), T_ref = T(h,P). "
             ">0 si le frigorigène se refroidit."
         ),
     )
@@ -618,6 +618,22 @@ def render_metrics(result: SimulationResult) -> None:
         "ṁ·cp·ΔT (solveur)",
         f"{o.Q_cp_W:.1f} W",
         help="Équivalent du modèle linéaire à cp constant ; peut différer de ṁ·Δh réel.",
+    )
+
+    u_all = np.concatenate(
+        [result.u_ref_e1.ravel(), result.u_ref_e2.ravel()]
+    )
+    tau_all = np.concatenate(
+        [result.tau_ref_e1.ravel(), result.tau_ref_e2.ravel()]
+    )
+    rho_all = np.concatenate(
+        [result.rho_ref_e1.ravel(), result.rho_ref_e2.ravel()]
+    )
+    st.caption(
+        f"Frigorigène tube : u ∈ [{float(np.min(u_all)):.2f}, {float(np.max(u_all)):.2f}] m/s · "
+        f"ρ ∈ [{float(np.min(rho_all)):.1f}, {float(np.max(rho_all)):.1f}] kg/m³ · "
+        f"τ ∈ [{float(np.min(tau_all))*1e3:.1f}, {float(np.max(tau_all))*1e3:.1f}] ms "
+        f"(ṁ constant, ρ(P,h) CoolProp ; plus lent → plus d’échange)"
     )
 
 
