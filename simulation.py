@@ -501,6 +501,22 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
 solve_exchanger_chain = solve
 
 
+def temperatures_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.ndarray]:
+    """Températures air / frigorigène, une valeur par cellule le long du serpentin."""
+    n = len(result.path)
+    T_air = np.empty(n, dtype=float)
+    T_ref = np.empty(n, dtype=float)
+    for i, cell in enumerate(result.path):
+        ex, col, row = cell
+        if ex == E1:
+            T_air[i] = result.T_air_e1[row, col]
+            T_ref[i] = result.T_ref_e1[row, col]
+        else:
+            T_air[i] = result.T_air_e2[row, col]
+            T_ref[i] = result.T_ref_e2[row, col]
+    return T_air, T_ref
+
+
 def format_map(data: np.ndarray, label: str) -> str:
     n_rows, n_cols = data.shape
     lines = [f"{label} [{n_rows}×{n_cols}] :"]

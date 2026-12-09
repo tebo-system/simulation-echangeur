@@ -13,10 +13,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import streamlit as st
-from matplotlib import colors
 
 from simulation import (
     AirInput,
+    E1,
     HeatTransferParams,
     RefrigerantInput,
     SimulationConfig,
@@ -24,6 +24,7 @@ from simulation import (
     describe_outputs,
     list_fluids,
     solve,
+    temperatures_along_path,
 )
 
 
@@ -116,11 +117,33 @@ def build_config_from_sidebar() -> SimulationConfig:
     )
 
 
+def _shared_temperature_ylim(*series: np.ndarray) -> tuple[float, float]:
+    """Échelle Y commune pour comparer courbes air et frigorigène."""
+    finite = np.concatenate([np.asarray(s, dtype=float).ravel() for s in series])
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        return 0.0, 1.0
+    t_min = float(finite.min())
+    t_max = float(finite.max())
+    if abs(t_max - t_min) < 1e-9:
+        pad = 1.0
+    else:
+        pad = 0.05 * (t_max - t_min)
+    return t_min - pad, t_max + pad
+
+
 def make_results_figure(result: SimulationResult) -> plt.Figure:
-    """Cartes air/frigorigène + diagramme enthalpique (réutilise la logique d'example.py)."""
-    geom = result.geom
+    """Courbes T cellulaire (air + frigorigène, même échelle Y) + diagramme enthalpique."""
     o = result.outputs
     fluid = result.fluid
+    path = result.path
+    n_cells = len(path)
+    cell_idx = np.arange(n_cells)
+    T_air_path, T_ref_path = temperatures_along_path(result)
+    y_lo, y_hi = _shared_temperature_ylim(T_air_path, T_ref_path)
+
+    # Frontière E1 → E2 le long du serpentin (première cellule E2)
+    e2_start = next((i for i, cell in enumerate(path) if cell[0] != E1), None)
 
     T_op_min = min(result.config.refrigerant.T_in, o.T_ref_out)
     T_op_max = max(result.config.refrigerant.T_in, o.T_ref_out)
@@ -135,38 +158,52 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     gs = fig.add_gridspec(2, 2, width_ratios=[1.4, 1.0])
 
     ax_air = fig.add_subplot(gs[0, 0])
-    ax_ref = fig.add_subplot(gs[1, 0])
+    ax_ref = fig.add_subplot(gs[1, 0], sharex=ax_air)
     ax_h = fig.add_subplot(gs[:, 1])
 
-    cmap = plt.cm.coolwarm.copy()
-    cmap.set_bad(color="#e8e8e8")
+    # Haut : variation T air — un point par cellule (ordre serpentin, colocated)
+    ax_air.plot(
+        cell_idx,
+        T_air_path,
+        "o-",
+        color="#264653",
+        ms=3.5,
+        lw=1.4,
+        label="T air (par cellule)",
+    )
+    if e2_start is not None:
+        ax_air.axvline(e2_start - 0.5, color="k", lw=1.0, ls="--", alpha=0.7)
+    ax_air.set_ylim(y_lo, y_hi)
+    ax_air.set_ylabel("Température [°C]")
+    ax_air.set_title("Variation T air (°C) — 1 point / cellule (ordre serpentin)")
+    ax_air.grid(True, alpha=0.3)
+    ax_air.legend(loc="best", fontsize=8)
 
-    def _panel(ax, data, title):
-        finite = data[np.isfinite(data)]
-        vmin, vmax = (finite.min(), finite.max()) if finite.size else (0.0, 1.0)
-        if abs(vmax - vmin) < 1e-9:
-            vmax = vmin + 1.0
-        im = ax.imshow(
-            data,
-            aspect="auto",
-            origin="upper",
-            cmap=cmap,
-            norm=colors.Normalize(vmin=vmin, vmax=vmax),
-            interpolation="nearest",
+    # Bas : évolution T frigorigène — un point par cellule le long du serpentin
+    ax_ref.plot(
+        cell_idx,
+        T_ref_path,
+        "o-",
+        color="#e76f51",
+        ms=3.5,
+        lw=1.4,
+        label="T frigorigène (par cellule)",
+    )
+    if e2_start is not None:
+        ax_ref.axvline(
+            e2_start - 0.5,
+            color="k",
+            lw=1.0,
+            ls="--",
+            alpha=0.7,
+            label="E1 → E2",
         )
-        x_gap0 = geom.e2_cols - 0.5
-        x_gap1 = geom.e2_cols + geom.gap_cols - 0.5
-        ax.axvline(x_gap0, color="k", lw=1.0, ls="--", alpha=0.7)
-        ax.axvline(x_gap1, color="k", lw=1.0, ls="--", alpha=0.7)
-        ax.set_title(title)
-        ax.set_xlabel("Colonnes (E2 | gap | E1)")
-        ax.set_ylabel("Lignes (1 en haut)")
-        ax.set_yticks(range(geom.n_rows))
-        ax.set_yticklabels([f"L{j + 1}" for j in range(geom.n_rows)])
-        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="°C")
-
-    _panel(ax_air, result.T_air, "Carte air (°C) — F1↓ E2, F3↑ E1")
-    _panel(ax_ref, result.T_ref, "Carte frigorigène (°C) — serpentin")
+    ax_ref.set_ylim(y_lo, y_hi)
+    ax_ref.set_xlabel("Indice cellule le long du serpentin (entrée → sortie)")
+    ax_ref.set_ylabel("Température [°C]")
+    ax_ref.set_title("Diagramme T frigorigène (°C) — 1 point / cellule")
+    ax_ref.grid(True, alpha=0.3)
+    ax_ref.legend(loc="best", fontsize=8)
 
     ax_h.plot(
         h_iso,
