@@ -120,18 +120,22 @@ pip install -r requirements.txt
 
 ## Auto-réglage pression (liquide en L4C4)
 
-La pression de circuit peut être inversée pour que le frigorigène soit **juste liquide saturé**
-(`h = h_f`, titre `x ≈ 0`) en **L4C4** (ligne 4, colonne 4 de la grille visible =
-cellule E2 locale `(col=3, row=3)`, jonction gap / bas-gauche E1).
+La pression de circuit peut être inversée pour placer le **front liquide** juste en
+**L4C4** (ligne 4, colonne 4 de la grille visible = cellule E2 locale `(col=3, row=3)`,
+jonction gap / bas-gauche E1) :
 
-Algorithme : résidu `f(P) = h_cell(P) − h_f(P)` (monotone décroissant en P) →
-encadrement d’un changement de signe → **Brent** (`scipy.optimize.brentq`).
+- L4C4 **100 % liquide** : `h ≤ h_f` (`x ≈ 0`)
+- cellule **amont** sur le serpentin encore diphasique/vapeur : `h > h_f`
+
+Algorithme : résidu `f(P) = h_L4C4(P) − h_f(P)` (monotone décroissant en P) →
+encadrement d’un changement de signe → **Brent** (`scipy.optimize.brentq`), puis
+validation de la bande front (L4C4 liquide ∧ amont non-liquide).
 
 ```python
 from simulation import SimulationConfig, tune_pressure_for_saturated_liquid
 
 tune = tune_pressure_for_saturated_liquid(SimulationConfig())
-print(tune.pressure_bar, tune.quality, tune.message)
+print(tune.pressure_bar, tune.quality, tune.prev_quality, tune.front_ok, tune.message)
 ```
 
 Dans Streamlit (sidebar) : bouton **Auto-régler P (liquide L4C4)** — met à jour le champ
