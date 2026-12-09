@@ -1753,6 +1753,53 @@ def temperatures_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.nd
     return T_air, T_ref
 
 
+def fin_wall_temperature(
+    T_air: float,
+    T_ref: float,
+    ha_air: float,
+    ha_eff: float,
+) -> float:
+    """Température surface ailette / paroi [°C] via bilan série.
+
+    Flux unique Q = ha_eff·(T_ref − T_air) = ha_air·(T_fin − T_air)
+    = ha_tube·(T_ref − T_fin), avec ha_tube = h_i·A_i·f(τ) et
+    1/ha_eff = 1/ha_air + 1/ha_tube.
+
+    Donc ::
+
+        T_fin = T_air + (ha_eff / ha_air) · (T_ref − T_air)
+              = (ha_air·T_air + ha_tube·T_ref) / (ha_air + ha_tube)
+
+    Retourne NaN si ha_air ou ha_eff ≤ 0 (cellule adiabatique).
+    """
+    ha_air = float(ha_air)
+    ha_eff = float(ha_eff)
+    if ha_air <= 0.0 or ha_eff <= 0.0:
+        return float("nan")
+    return float(T_air) + (ha_eff / ha_air) * (float(T_ref) - float(T_air))
+
+
+def fin_wall_temperatures_along_path(result: SimulationResult) -> np.ndarray:
+    """T_fin [°C] par cellule le long du serpentin (même index que path / Tin–Tout).
+
+    Utilise les T_air / T_ref lumped (= Tout cellule), ha_air face E1/E2,
+    et ha_eff persisté (série air + tube×contact).
+    """
+    ha_e2, ha_e1, _, _ = resolve_exchanger_ha(result.config)
+    T_air, T_ref = temperatures_along_path(result)
+    n = len(result.path)
+    T_fin = np.empty(n, dtype=float)
+    for i, cell in enumerate(result.path):
+        ex, col, row = cell
+        ha_air = ha_e2 if ex == E2 else ha_e1
+        if ex == E1:
+            ha_eff = float(result.ha_eff_e1[row, col])
+        else:
+            ha_eff = float(result.ha_eff_e2[row, col])
+        T_fin[i] = fin_wall_temperature(T_air[i], T_ref[i], ha_air, ha_eff)
+    return T_fin
+
+
 def cell_endpoint_temperatures(
     result: SimulationResult,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:

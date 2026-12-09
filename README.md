@@ -43,6 +43,15 @@ géométrie (F1/E2, F3/E1). Le long du serpentin, à ṁ constant :
 4. `ha_eff` = série `ha_air` + `h_i·A_i·f(τ)` ;
 5. bilan `ṁ·Δh = ha_eff·(T(h,P)−T_air)` avec palier Tsat.
 
+Température de surface ailette / paroi (post-traitement, même index cellule) :
+
+```
+Q = ha_eff·(T_ref − T_air) = ha_air·(T_fin − T_air) = ha_tube·(T_ref − T_fin)
+T_fin = T_air + (ha_eff / ha_air)·(T_ref − T_air)
+```
+
+avec `ha_tube = h_i·A_i·f(τ)`. Tracée sur le graphe Tin–Tout (air/ref conservés).
+
 Amorçage linéaire (cp constant, `ha` air), puis itération enthalpie sur ce
 parcours cellule à cellule. `T_ref` reste entre `T` amont et `T_air`.
 

@@ -35,6 +35,7 @@ from simulation import (
     describe_outputs,
     e1_refrigerant_boundary_field,
     e2_refrigerant_boundary_field,
+    fin_wall_temperatures_along_path,
     list_fluids,
     refrigerant_row_endpoints,
     refrigerant_th_along_path,
@@ -424,7 +425,7 @@ def make_temperature_maps_plotly(result: SimulationResult):
 
 
 def make_results_figure(result: SimulationResult) -> plt.Figure:
-    """Courbe T air/ref (Tin→Tout / cellule) + diagramme T–h."""
+    """Courbe T air/ref/ailette (Tin→Tout / cellule) + diagramme T–h."""
     o = result.outputs
     fluid = result.fluid
     path = result.path
@@ -434,13 +435,28 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         result, n_sub=n_sub
     )
     T_air_in, T_air_out, T_ref_in, T_ref_out = cell_endpoint_temperatures(result)
+    T_fin_cell = fin_wall_temperatures_along_path(result)
+    # T_fin lumped constant sur [i, i+1] — même x-index cellule que air/ref
+    T_fin_prof = np.empty_like(T_air_prof)
+    for i in range(n_cells):
+        sl = slice(i * n_sub, i * n_sub + n_sub + 1)
+        T_fin_prof[sl] = T_fin_cell[i]
     cell_idx = np.arange(n_cells)
+    cell_mid = cell_idx + 0.5
 
     e2_start = next((i for i, cell in enumerate(path) if cell[0] != E1), None)
 
     h_ref_path, T_ref_th = refrigerant_th_along_path(result)
     y_lo, y_hi = _shared_temperature_ylim(
-        T_air_prof, T_ref_prof, T_ref_th, T_air_in, T_air_out, T_ref_in, T_ref_out
+        T_air_prof,
+        T_ref_prof,
+        T_fin_prof,
+        T_ref_th,
+        T_air_in,
+        T_air_out,
+        T_ref_in,
+        T_ref_out,
+        T_fin_cell,
     )
     T_air_ends, air_labels = air_block_endpoint_path(result)
     air_steps = np.arange(len(T_air_ends))
@@ -478,6 +494,14 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         label="T frigorigène (Tin→Tout)",
     )
     ax_T.plot(
+        x_prof,
+        T_fin_prof,
+        "-",
+        color="#2a9d8f",
+        lw=1.6,
+        label="T ailette / paroi (série ha_air, h_i)",
+    )
+    ax_T.plot(
         cell_idx,
         T_air_in,
         "o",
@@ -513,6 +537,16 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         ms=3.5,
         label="Ref Tout",
     )
+    ax_T.plot(
+        cell_mid,
+        T_fin_cell,
+        "D",
+        color="#2a9d8f",
+        ms=3.5,
+        mfc="white",
+        mew=1.1,
+        label="T_fin (centre cellule)",
+    )
     if e2_start is not None:
         ax_T.axvline(
             e2_start,
@@ -525,7 +559,7 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     ax_T.set_ylim(y_lo, y_hi)
     ax_T.set_xlabel("Indice cellule le long du serpentin (Tin → Tout / cellule)")
     ax_T.set_ylabel("Température [°C]")
-    ax_T.set_title("T air & frigorigène — Tin et Tout par cellule (~10 pts)")
+    ax_T.set_title("T air, frigorigène & ailette — Tin/Tout + T_fin par cellule")
     ax_T.grid(True, alpha=0.3)
     ax_T.legend(loc="best", fontsize=7)
 
@@ -751,6 +785,25 @@ if __name__ == "__main__":
         assert len(x_w) == len(res_lo.path) * 10 + 1
         Tai, Tao, Tri, Tro = cell_endpoint_temperatures(res_lo)
         assert np.allclose(Tai[0], Ta_w[0]) and np.allclose(Tao[-1], Ta_w[-1])
+        from simulation import fin_wall_temperatures_along_path, resolve_exchanger_ha
+
+        T_fin = fin_wall_temperatures_along_path(res_lo)
+        assert T_fin.shape == T_air_p.shape
+        ha_e2, ha_e1, _, _ = resolve_exchanger_ha(res_lo.config)
+        for i, cell in enumerate(res_lo.path):
+            ex, col, row = cell
+            ha_a = ha_e2 if ex != E1 else ha_e1
+            ha_e = (
+                float(res_lo.ha_eff_e1[row, col])
+                if ex == E1
+                else float(res_lo.ha_eff_e2[row, col])
+            )
+            if ha_a > 0 and ha_e > 0:
+                expect = T_air_p[i] + (ha_e / ha_a) * (T_ref_p[i] - T_air_p[i])
+                assert abs(T_fin[i] - expect) < 1e-9
+                # Entre air et ref (échange ref → air)
+                lo, hi = sorted((T_air_p[i], T_ref_p[i]))
+                assert lo - 1e-6 <= T_fin[i] <= hi + 1e-6
         fig2 = make_results_figure(res_lo)
         plt.close(fig2)
 
