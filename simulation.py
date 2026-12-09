@@ -1357,18 +1357,20 @@ def air_boundary_field(result: SimulationResult) -> Tuple[np.ndarray, List[str]]
     return z, labels
 
 
-def e2_refrigerant_boundary_field(result: SimulationResult) -> np.ndarray:
-    """T frigorigène E2 aux frontières verticales : (n_rows × e2_cols+1).
+def _refrigerant_boundary_field_for_exchanger(
+    result: SimulationResult,
+    target_ex: int,
+    n_cols: int,
+) -> np.ndarray:
+    """T frigorigène aux frontières verticales d'un échangeur : (n_rows × n_cols+1).
 
-    Colonne spatiale 0 = bord gauche, ``e2_cols`` = bord droit.
+    Colonne spatiale 0 = bord gauche, ``n_cols`` = bord droit.
     ``T_ref`` cellule = sortie ; Tin vraie = sortie amont (serpentin).
     Pour une cellule col c :
     - flux → : Tin sur face c, Tout sur face c+1
     - flux ← : Tin sur face c+1, Tout sur face c
     """
-    geom = result.geom
-    n_rows = geom.n_rows
-    n_cols = geom.e2_cols
+    n_rows = result.geom.n_rows
     z = np.full((n_rows, n_cols + 1), np.nan, dtype=float)
 
     def _T_cell(ex: int, col: int, row: int) -> float:
@@ -1380,13 +1382,11 @@ def e2_refrigerant_boundary_field(result: SimulationResult) -> np.ndarray:
     T_up = float(result.config.refrigerant.T_in)
     for cell in path:
         ex, col, row = cell
-        if ex != E2:
+        if ex != target_ex:
             T_up = _T_cell(ex, col, row)
             continue
-        # Sens local : colonne suivante sur la même ligne, sinon depuis l'ordre path
-        cols_on_row = [c for (e, c, r) in path if e == E2 and r == row]
+        cols_on_row = [c for (e, c, r) in path if e == target_ex and r == row]
         left_to_right = bool(cols_on_row) and cols_on_row[-1] >= cols_on_row[0]
-        # Plus fiable : comparer col à la position suivante dans cols_on_row
         try:
             idx = cols_on_row.index(col)
         except ValueError:
@@ -1396,14 +1396,28 @@ def e2_refrigerant_boundary_field(result: SimulationResult) -> np.ndarray:
         elif idx > 0:
             left_to_right = col > cols_on_row[idx - 1]
 
+        T_out = _T_cell(ex, col, row)
         if left_to_right:
             z[row, col] = T_up  # face gauche = entrée
-            z[row, col + 1] = float(result.T_ref_e2[row, col])  # face droite = sortie
+            z[row, col + 1] = T_out  # face droite = sortie
         else:
             z[row, col + 1] = T_up  # face droite = entrée
-            z[row, col] = float(result.T_ref_e2[row, col])  # face gauche = sortie
-        T_up = float(result.T_ref_e2[row, col])
+            z[row, col] = T_out  # face gauche = sortie
+        T_up = T_out
     return z
+
+
+def e2_refrigerant_boundary_field(result: SimulationResult) -> np.ndarray:
+    """T frigorigène E2 aux frontières verticales : (n_rows × e2_cols+1)."""
+    return _refrigerant_boundary_field_for_exchanger(result, E2, result.geom.e2_cols)
+
+
+def e1_refrigerant_boundary_field(result: SimulationResult) -> np.ndarray:
+    """T frigorigène E1 aux frontières verticales : (n_rows × e1_cols+1).
+
+    Même convention que ``e2_refrigerant_boundary_field`` (17 colonnes pour 16 cellules).
+    """
+    return _refrigerant_boundary_field_for_exchanger(result, E1, result.geom.e1_cols)
 
 
 def refrigerant_row_endpoints(
