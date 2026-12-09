@@ -93,7 +93,34 @@ pip install -r requirements.txt
 - Si la compilation est nécessaire : installer les outils Xcode (`xcode-select --install`) et éventuellement `brew install cmake`.  
 - Sans CoolProp, la simulation bascule sur la table de secours (précision réduite).
 
-## Lancer (affichage GUI sur Mac)
+## Dashboard interactif (Streamlit)
+
+Interface web pour choisir les paramètres (`SimulationConfig`), lancer le solveur et afficher les cartes + le diagramme enthalpique dans le navigateur (sans dépendre uniquement d’une PNG).
+
+```bash
+chmod +x run_dashboard.sh
+./run_dashboard.sh
+```
+
+Équivalents :
+
+```bash
+make dashboard
+# ou
+streamlit run app.py
+```
+
+Puis ouvrir l’URL affichée (souvent `http://localhost:8501`).
+
+Smoke-test hors navigateur (import + un solve + figure) :
+
+```bash
+make smoke
+# ou
+SIM_SMOKE=1 MPLBACKEND=Agg python app.py
+```
+
+## Lancer (affichage GUI matplotlib sur Mac)
 
 ```bash
 chmod +x run.sh
@@ -120,7 +147,7 @@ make run-headless
 
 ## Dépendances
 
-Voir `requirements.txt` : `numpy`, `scipy`, `matplotlib`, `CoolProp`.
+Voir `requirements.txt` : `numpy`, `scipy`, `matplotlib`, `CoolProp`, `streamlit`.
 
 ## API rapide
 
