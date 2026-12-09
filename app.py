@@ -228,7 +228,7 @@ def _shared_temperature_ylim(*series: np.ndarray) -> tuple[float, float]:
 
 
 def make_results_figure(result: SimulationResult) -> plt.Figure:
-    """Cartes 2D (échelle T partagée) + courbes T + diagramme T–h."""
+    """Cartes 2D (échelle T partagée) + courbe T air/ref commune + diagramme T–h."""
     from matplotlib import colors as mcolors
 
     o = result.outputs
@@ -272,13 +272,12 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     cmap.set_bad(color="#e8e8e8")
     norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
 
-    fig = plt.figure(figsize=(14, 11), constrained_layout=True)
-    gs = fig.add_gridspec(4, 2, width_ratios=[1.4, 1.0], height_ratios=[1.0, 1.0, 0.85, 0.85])
+    fig = plt.figure(figsize=(14, 10), constrained_layout=True)
+    gs = fig.add_gridspec(3, 2, width_ratios=[1.4, 1.0], height_ratios=[1.0, 1.0, 1.15])
 
     ax_map_air = fig.add_subplot(gs[0, 0])
     ax_map_ref = fig.add_subplot(gs[1, 0])
-    ax_air = fig.add_subplot(gs[2, 0])
-    ax_ref = fig.add_subplot(gs[3, 0], sharex=ax_air)
+    ax_T = fig.add_subplot(gs[2, 0])
     ax_h = fig.add_subplot(gs[:, 1])
 
     def _map_panel(ax, data, title):
@@ -305,35 +304,27 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     _map_panel(ax_map_air, result.T_air, "Carte air (°C) — F1↓ E2, F3↑ E1")
     _map_panel(ax_map_ref, result.T_ref, "Carte frigorigène (°C) — serpentin")
 
-    # Courbes T air / frigorigène — un point par cellule (ordre serpentin)
-    ax_air.plot(
+    # Une seule courbe : air + frigorigène vs même indice serpentin (ΔT visible)
+    ax_T.plot(
         cell_idx,
         T_air_path,
         "o-",
         color="#264653",
         ms=3.5,
         lw=1.4,
-        label="T air (par cellule)",
+        label="T air",
     )
-    if e2_start is not None:
-        ax_air.axvline(e2_start - 0.5, color="k", lw=1.0, ls="--", alpha=0.7)
-    ax_air.set_ylim(y_lo, y_hi)
-    ax_air.set_ylabel("Température [°C]")
-    ax_air.set_title("Variation T air (°C) — 1 point / cellule (ordre serpentin)")
-    ax_air.grid(True, alpha=0.3)
-    ax_air.legend(loc="best", fontsize=8)
-
-    ax_ref.plot(
+    ax_T.plot(
         cell_idx,
         T_ref_path,
         "o-",
         color="#e76f51",
         ms=3.5,
         lw=1.4,
-        label="T frigorigène (par cellule)",
+        label="T frigorigène",
     )
     if e2_start is not None:
-        ax_ref.axvline(
+        ax_T.axvline(
             e2_start - 0.5,
             color="k",
             lw=1.0,
@@ -341,12 +332,12 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
             alpha=0.7,
             label="E1 → E2",
         )
-    ax_ref.set_ylim(y_lo, y_hi)
-    ax_ref.set_xlabel("Indice cellule le long du serpentin (entrée → sortie)")
-    ax_ref.set_ylabel("Température [°C]")
-    ax_ref.set_title("Diagramme T frigorigène (°C) — 1 point / cellule")
-    ax_ref.grid(True, alpha=0.3)
-    ax_ref.legend(loc="best", fontsize=8)
+    ax_T.set_ylim(y_lo, y_hi)
+    ax_T.set_xlabel("Indice cellule le long du serpentin (entrée → sortie)")
+    ax_T.set_ylabel("Température [°C]")
+    ax_T.set_title("T air & frigorigène (°C) — même indice cellule (ΔT)")
+    ax_T.grid(True, alpha=0.3)
+    ax_T.legend(loc="best", fontsize=8)
 
     # --- Diagramme T–h : isobare continue + parcours bilan énergétique ---
     ax_h.plot(
@@ -425,7 +416,7 @@ def render_metrics(result: SimulationResult) -> None:
         f"{o.Q_ref_W:.1f} W",
         help=(
             "Puissance échangée côté frigorigène : Σ ha·(T_ref−T_air) "
-            "le long du serpentin (évite le saut H(T,P) à Tsat). "
+            "avec T_ref = T(h,P) (palier Tsat en diphasique). "
             ">0 si le frigorigène se refroidit."
         ),
     )

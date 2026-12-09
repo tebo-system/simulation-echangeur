@@ -178,6 +178,67 @@ class FluidState:
         except Exception:
             return None
 
+    def quality_from_enthalpy(self, h_Jkg: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
+        """Titre massique Q ∈ [0, 1] si h ∈ [h_f, h_g] ; sinon <0 (liq) ou >1 (vap)."""
+        h = np.asarray(h_Jkg, dtype=float)
+        sat_h = self.saturation_enthalpies()
+        if sat_h is None:
+            out = np.full_like(h, 0.5, dtype=float)
+            return float(out) if out.ndim == 0 else out
+        h_f, h_g = sat_h
+        dh = max(h_g - h_f, 1e-9)
+        out = (h - h_f) / dh
+        return float(out) if out.ndim == 0 else out
+
+    def temperature_from_enthalpy(
+        self, h_Jkg: Union[float, np.ndarray]
+    ) -> Union[float, np.ndarray]:
+        """T(h, P) [°C] : vapeur / palier Tsat (diphasique) / liquide.
+
+        Sur le dôme (h_f ≤ h ≤ h_g) on impose T = Tsat — contrairement à un
+        modèle cp-only qui ferait T ≠ Tsat pendant le changement de phase.
+        """
+        h = np.asarray(h_Jkg, dtype=float)
+        sat = self.saturation_temperatures()
+        sat_h = self.saturation_enthalpies()
+        href = 200_000.0
+
+        if sat is None or sat_h is None or self.backend != "CoolProp":
+            out = (h - href) / max(self.cp, 1e-9)
+            return float(out) if out.ndim == 0 else out
+
+        from CoolProp.CoolProp import PropsSI
+
+        h_f, h_g = sat_h
+        tsat = 0.5 * (sat[0] + sat[1])
+        # Marge numérique pour rester sur le palier aux bornes saturées
+        eps_h = max(1e-3, 1e-9 * max(abs(h_f), abs(h_g), 1.0))
+
+        def one(hi: float) -> float:
+            if h_f - eps_h <= hi <= h_g + eps_h:
+                return tsat
+            try:
+                return float(
+                    PropsSI(
+                        "T",
+                        "P",
+                        self.pressure_Pa,
+                        "H",
+                        float(hi),
+                        self.coolprop_name,
+                    )
+                    - 273.15
+                )
+            except Exception:
+                # Secours local : extrapolation cp autour du dôme
+                if hi > h_g:
+                    return tsat + (hi - h_g) / max(self.cp, 1e-9)
+                return tsat + (hi - h_f) / max(self.cp, 1e-9)
+
+        if h.ndim == 0:
+            return one(float(h))
+        return np.vectorize(one)(h)
+
     def isobar_enthalpy_curve(
         self, T_min_C: float, T_max_C: float, n: int = 200
     ) -> Tuple[np.ndarray, np.ndarray]:
@@ -780,6 +841,136 @@ def _active_cells(geom: Geometry) -> List[Cell]:
     return cells
 
 
+def _solve_cell_outlet_state(
+    fluid: FluidState,
+    h_up: float,
+    T_air: float,
+    ha: float,
+    m_dot: float,
+) -> Tuple[float, float]:
+    """Bilan cellule : ṁ·(h_up − h) = ha·(T(h,P) − T_air). Retourne (h, T) sortie.
+
+    Priorité au palier diphasique (T = Tsat) ; sinon branche mono via T(h,P).
+    """
+    m_dot = max(float(m_dot), 1e-12)
+    coef = float(ha) / m_dot  # J/(kg·K)
+    sat = fluid.saturation_temperatures()
+    sat_h = fluid.saturation_enthalpies()
+
+    # Sans dôme (fallback cp) : modèle linéaire équivalent
+    if sat is None or sat_h is None:
+        href = 200_000.0
+        cp = max(fluid.cp, 1e-9)
+        T_up = (float(h_up) - href) / cp
+        C = m_dot * cp
+        T = (C * T_up + ha * T_air) / (C + ha)
+        h = href + cp * T
+        return float(h), float(T)
+
+    h_f, h_g = sat_h
+    tsat = 0.5 * (sat[0] + sat[1])
+    target = float(h_up) + coef * float(T_air)
+
+    # Candidat diphasique (T fixe = Tsat) — forme fermée
+    h_tp = float(h_up) - coef * (tsat - float(T_air))
+    if h_f <= h_tp <= h_g:
+        return h_tp, tsat
+
+    def f_res(h: float) -> float:
+        return h + coef * float(fluid.temperature_from_enthalpy(h)) - target
+
+    def _brent_on(h_lo: float, h_hi: float) -> Optional[float]:
+        if h_hi < h_lo:
+            h_lo, h_hi = h_hi, h_lo
+        if h_hi - h_lo < 1e-9:
+            return None
+        flo, fhi = f_res(h_lo), f_res(h_hi)
+        if not (np.isfinite(flo) and np.isfinite(fhi)):
+            return None
+        if flo * fhi > 0:
+            return None
+        # Dichotomie (évite dépendance optimize pour un scalaire borné)
+        lo, hi = h_lo, h_hi
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            fm = f_res(mid)
+            if not np.isfinite(fm) or abs(fm) < 1e-6 or hi - lo < 1e-4:
+                return mid
+            if flo * fm <= 0:
+                hi, fhi = mid, fm
+            else:
+                lo, flo = mid, fm
+        return 0.5 * (lo + hi)
+
+    # Branche vapeur (h ≥ h_g)
+    if h_tp > h_g:
+        span = max(abs(coef) * 80.0, abs(float(h_up) - h_g), 5e3)
+        h_v = _brent_on(h_g, max(float(h_up), h_g) + span)
+        if h_v is not None and h_v >= h_g - 1e-3:
+            return float(h_v), float(fluid.temperature_from_enthalpy(h_v))
+        # Secours : cp vapeur autour de Tsat
+        T = (float(h_up) / max(fluid.cp, 1e-9) + coef * T_air) / (1.0 + coef / max(fluid.cp, 1e-9))
+        # ré-exprimer via h = h_g + cp*(T - Tsat) si T>Tsat
+        if T >= tsat:
+            h = h_g + max(fluid.cp, 1e-9) * (T - tsat)
+            return float(h), float(T)
+        return h_g, tsat
+
+    # Branche liquide (h ≤ h_f)
+    span = max(abs(coef) * 80.0, abs(h_f - float(h_up)), 5e3)
+    h_l = _brent_on(h_f - span, h_f)
+    if h_l is not None and h_l <= h_f + 1e-3:
+        return float(h_l), float(fluid.temperature_from_enthalpy(h_l))
+    T = tsat + (h_tp - h_f) / max(fluid.cp, 1e-9)
+    h = h_f + max(fluid.cp, 1e-9) * (T - tsat)
+    return float(h), float(T)
+
+
+def _solve_air_given_T_ref(
+    geom: Geometry,
+    air: AirInput,
+    ha: float,
+    cells: List[Cell],
+    index: Dict[Cell, int],
+    T_ref_vec: np.ndarray,
+) -> np.ndarray:
+    """Résout le champ air (linéaire) à T_ref fixé par cellule."""
+    n = len(cells)
+    A = lil_matrix((n, n), dtype=float)
+    b = np.zeros(n, dtype=float)
+    Ca1 = air.C_F1 / geom.e2_cols
+    Ca3 = air.C_F3 / geom.e1_cols
+    bottom = geom.n_rows - 1
+    mix_coeff = (Ca3 * air.C_F1 / air.C_F3) * (1.0 / geom.e2_cols)
+    mix_known = (Ca3 * air.C_F2 / air.C_F3) * air.T_F2_in
+
+    for cell in cells:
+        ex, col, row = cell
+        ia = index[cell]
+        tr = float(T_ref_vec[ia])
+        if ex == E2:
+            A[ia, ia] = Ca1 + ha
+            b[ia] = ha * tr
+            if row == 0:
+                b[ia] += Ca1 * air.T_F1_in
+            else:
+                A[ia, index[(E2, col, row - 1)]] -= Ca1
+        else:
+            A[ia, ia] = Ca3 + ha
+            b[ia] = ha * tr
+            if row == bottom:
+                for c2 in range(geom.e2_cols):
+                    A[ia, index[(E2, c2, bottom)]] -= mix_coeff
+                b[ia] += mix_known
+            else:
+                A[ia, index[(E1, col, row + 1)]] -= Ca3
+
+    T_air = spsolve(A.tocsr(), b)
+    if not np.all(np.isfinite(T_air)):
+        raise RuntimeError("Résolution air non finie")
+    return np.asarray(T_air, dtype=float)
+
+
 def solve(config: SimulationConfig | None = None) -> SimulationResult:
     config = config or SimulationConfig()
     geom = config.resolved_geometry()
@@ -814,6 +1005,7 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     mix_coeff = (Ca3 * air.C_F1 / air.C_F3) * (1.0 / geom.e2_cols)
     mix_known = (Ca3 * air.C_F2 / air.C_F3) * air.T_F2_in
 
+    # Amorçage : système linéaire cp-only (air + frigorigène)
     for cell in cells:
         ex, col, row = cell
         ia, ir = ka(cell), kr(cell)
@@ -846,7 +1038,34 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     if not np.all(np.isfinite(x)):
         raise RuntimeError("Résolution non finie")
 
-    T_air_vec, T_ref_vec = x[:n], x[n:]
+    T_air_vec = np.asarray(x[:n], dtype=float)
+    T_ref_vec = np.asarray(x[n:], dtype=float)
+
+    # --- Correction enthalpie / titre : T = T(h,P) avec palier Tsat ---
+    # Le solveur cp-only force T≠Tsat dans le dôme. On itère :
+    #   (1) marche serpentin h,T = bilan cellule + T(h,P)
+    #   (2) re-résolution air à T_ref fixé
+    h_in = float(fluid.enthalpy(ref.T_in))
+    h_cell = np.full(n, h_in, dtype=float)
+    max_iter = 40
+    tol = 1e-4
+    for _ in range(max_iter):
+        T_ref_prev = T_ref_vec.copy()
+        h_prev = h_in
+        for cell in path:
+            k = index[cell]
+            h_out, T_out = _solve_cell_outlet_state(
+                fluid, h_prev, float(T_air_vec[k]), ha, ref.mass_flow
+            )
+            h_cell[k] = h_out
+            T_ref_vec[k] = T_out
+            h_prev = h_out
+
+        T_air_vec = _solve_air_given_T_ref(geom, air, ha, cells, index, T_ref_vec)
+        err = float(np.max(np.abs(T_ref_vec - T_ref_prev)))
+        if err < tol:
+            break
+
     T_air_plot = np.full((geom.n_rows, geom.total_plot_cols), np.nan)
     T_ref_plot = np.full_like(T_air_plot, np.nan)
     T_air_e1 = np.zeros((geom.n_rows, geom.e1_cols))
@@ -871,16 +1090,14 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     T_F3_out = float(np.mean(T_air_e1[0, :]))
     T_ref_out = float(T_ref_vec[index[path[-1]]])
 
-    # P échangée : ne pas utiliser H(T_out,P) si la trajectoire croise Tsat —
-    # PropsSI H(T,P) saute h_g→h_f et surestime Δh du latent heat. On intègre
-    # le bilan cellulaire (cohérent avec le solveur) : Σ ha·(T_ref−T_air).
+    # P échangée : Σ ha·(T_ref−T_air) avec T_ref thermo (Tsat en diphasique).
     Q_cp_W = ref.mass_flow * fluid.cp * (ref.T_in - T_ref_out)
     Q_cells = 0.0
     for cell in path:
         k = index[cell]
         Q_cells += ha * (float(T_ref_vec[k]) - float(T_air_vec[k]))
     Q_ref_W = float(Q_cells)
-    Q_method = "energy_balance"
+    Q_method = "energy_balance_h_quality"
     Q_air_W = air.C_F1 * (T_F1_out - air.T_F1_in) + air.C_F3 * (T_F3_out - T_F3_in)
 
     return SimulationResult(
@@ -946,23 +1163,25 @@ def air_row_mean_path(result: SimulationResult) -> Tuple[np.ndarray, List[str]]:
 def refrigerant_th_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.ndarray]:
     """Points (h [kJ/kg], T [°C]) frigorigène le long du serpentin.
 
-    h est intégré par bilan énergétique cellulaire à partir de h(T_in, P),
-    pour rester continu à la traversée de Tsat (évite le saut CoolProp
-    H(T,P) ≈ h_g → h_f hors équilibre diphasique).
+    h est intégré par bilan énergétique cellulaire à partir de h(T_in, P).
+    T est reconstruite par ``temperature_from_enthalpy`` (palier Tsat si
+    h_f ≤ h ≤ h_g) pour coller au dôme isobare — pas le T cp-only brut.
     """
     T_air, T_ref = temperatures_along_path(result)
     fluid = result.fluid
-    m = result.config.refrigerant.mass_flow
+    m = max(result.config.refrigerant.mass_flow, 1e-12)
     ha = result.config.heat_transfer.h * result.config.heat_transfer.area
     h_in = float(fluid.enthalpy(result.config.refrigerant.T_in))
     h = np.empty(len(T_ref), dtype=float)
+    T_th = np.empty(len(T_ref), dtype=float)
     h_prev = h_in
     for i in range(len(T_ref)):
         # Q quittant le frigorigène dans la cellule i [W]
         q_cell = ha * (float(T_ref[i]) - float(T_air[i]))
         h_prev = h_prev - q_cell / m
         h[i] = h_prev
-    return h / 1000.0, T_ref
+        T_th[i] = float(fluid.temperature_from_enthalpy(h_prev))
+    return h / 1000.0, T_th
 
 
 def format_map(data: np.ndarray, label: str) -> str:
