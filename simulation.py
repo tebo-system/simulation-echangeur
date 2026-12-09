@@ -1329,6 +1329,83 @@ def air_block_endpoint_path(result: SimulationResult) -> Tuple[np.ndarray, List[
     return np.asarray(temps, dtype=float), labels
 
 
+def air_boundary_field(result: SimulationResult) -> Tuple[np.ndarray, List[str]]:
+    """Champ air aux frontières horizontales (n_rows+1 lignes), pas aux centres.
+
+    Indexation haut → bas (même convention que les cartes Plotly) :
+    - E2 F1↓ : ligne 0 = Tin F1, ligne k+1 = sortie de la cellule ligne k
+    - E1 F3↑ : ligne 0 = sortie haut (L1), …, ligne n-1 = sortie L4,
+      ligne n = Tin F3 (bas)
+    """
+    geom = result.geom
+    n = geom.n_rows
+    z = np.full((n + 1, geom.total_plot_cols), np.nan, dtype=float)
+
+    # E2 : Tin en haut, puis sorties de chaque cellule
+    z[0, 0 : geom.e2_cols] = float(result.config.air.T_F1_in)
+    z[1 : n + 1, 0 : geom.e2_cols] = result.T_air_e2
+
+    # E1 : sorties cellulaires alignées haut→bas, Tin F3 en bas
+    c0 = geom.e2_cols + geom.gap_cols
+    z[0:n, c0 : c0 + geom.e1_cols] = result.T_air_e1
+    z[n, c0 : c0 + geom.e1_cols] = float(result.outputs.T_F3_in)
+
+    labels = ["Tin/haut"]
+    for k in range(1, n):
+        labels.append(f"L{k}|L{k + 1}")
+    labels.append("Tout/bas")
+    return z, labels
+
+
+def e2_refrigerant_boundary_field(result: SimulationResult) -> np.ndarray:
+    """T frigorigène E2 aux frontières verticales : (n_rows × e2_cols+1).
+
+    Colonne spatiale 0 = bord gauche, ``e2_cols`` = bord droit.
+    ``T_ref`` cellule = sortie ; Tin vraie = sortie amont (serpentin).
+    Pour une cellule col c :
+    - flux → : Tin sur face c, Tout sur face c+1
+    - flux ← : Tin sur face c+1, Tout sur face c
+    """
+    geom = result.geom
+    n_rows = geom.n_rows
+    n_cols = geom.e2_cols
+    z = np.full((n_rows, n_cols + 1), np.nan, dtype=float)
+
+    def _T_cell(ex: int, col: int, row: int) -> float:
+        if ex == E1:
+            return float(result.T_ref_e1[row, col])
+        return float(result.T_ref_e2[row, col])
+
+    path = result.path
+    T_up = float(result.config.refrigerant.T_in)
+    for cell in path:
+        ex, col, row = cell
+        if ex != E2:
+            T_up = _T_cell(ex, col, row)
+            continue
+        # Sens local : colonne suivante sur la même ligne, sinon depuis l'ordre path
+        cols_on_row = [c for (e, c, r) in path if e == E2 and r == row]
+        left_to_right = bool(cols_on_row) and cols_on_row[-1] >= cols_on_row[0]
+        # Plus fiable : comparer col à la position suivante dans cols_on_row
+        try:
+            idx = cols_on_row.index(col)
+        except ValueError:
+            idx = -1
+        if idx >= 0 and idx + 1 < len(cols_on_row):
+            left_to_right = cols_on_row[idx + 1] > col
+        elif idx > 0:
+            left_to_right = col > cols_on_row[idx - 1]
+
+        if left_to_right:
+            z[row, col] = T_up  # face gauche = entrée
+            z[row, col + 1] = float(result.T_ref_e2[row, col])  # face droite = sortie
+        else:
+            z[row, col + 1] = T_up  # face droite = entrée
+            z[row, col] = float(result.T_ref_e2[row, col])  # face gauche = sortie
+        T_up = float(result.T_ref_e2[row, col])
+    return z
+
+
 def refrigerant_row_endpoints(
     result: SimulationResult,
 ) -> Dict[str, List[Tuple[int, float, float]]]:
@@ -1336,6 +1413,9 @@ def refrigerant_row_endpoints(
 
     Retourne ``{"E1": [(row, T_in, T_out), …], "E2": [...]}`` dans l'ordre
     des lignes 0…n_rows-1. Sens du serpentin pris depuis ``result.path``.
+
+    Pour E2, ``T_in`` est la vraie entrée de ligne (amont serpentin), pas le
+    T cellule de la première maille (qui est une sortie).
     """
     geom = result.geom
     path = result.path
@@ -1345,6 +1425,14 @@ def refrigerant_row_endpoints(
             return float(result.T_ref_e1[row, col])
         return float(result.T_ref_e2[row, col])
 
+    # Amont de chaque cellule le long du serpentin
+    T_upstream: Dict[Cell, float] = {}
+    T_prev = float(result.config.refrigerant.T_in)
+    for cell in path:
+        T_upstream[cell] = T_prev
+        ex, col, row = cell
+        T_prev = _T(ex, col, row)
+
     out: Dict[str, List[Tuple[int, float, float]]] = {"E1": [], "E2": []}
     for ex, key in ((E1, "E1"), (E2, "E2")):
         for row in range(geom.n_rows):
@@ -1352,7 +1440,9 @@ def refrigerant_row_endpoints(
             if not cols_in_order:
                 continue
             c_in, c_out = cols_in_order[0], cols_in_order[-1]
-            out[key].append((row, _T(ex, c_in, row), _T(ex, c_out, row)))
+            t_in = float(T_upstream[(ex, c_in, row)])
+            t_out = _T(ex, c_out, row)
+            out[key].append((row, t_in, t_out))
     return out
 
 

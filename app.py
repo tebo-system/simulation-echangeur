@@ -25,9 +25,11 @@ from simulation import (
     SimulationConfig,
     SimulationResult,
     air_block_endpoint_path,
+    air_boundary_field,
     air_side_ht_from_geometry,
     capacity_from_volume_m3h,
     describe_outputs,
+    e2_refrigerant_boundary_field,
     list_fluids,
     refrigerant_row_endpoints,
     refrigerant_th_along_path,
@@ -229,10 +231,14 @@ def _shared_temperature_ylim(*series: np.ndarray) -> tuple[float, float]:
 
 
 def _map_color_limits(result: SimulationResult) -> tuple[float, float]:
+    air_b, _ = air_boundary_field(result)
+    e2_b = e2_refrigerant_boundary_field(result)
     finite = np.concatenate(
         [
             result.T_air[np.isfinite(result.T_air)],
             result.T_ref[np.isfinite(result.T_ref)],
+            air_b[np.isfinite(air_b)],
+            e2_b[np.isfinite(e2_b)],
         ]
     )
     if finite.size == 0:
@@ -303,19 +309,22 @@ def _plotly_heatmap(
 
 
 def make_temperature_maps_plotly(result: SimulationResult):
-    """Cartes 2D Plotly (hover T à 0,1 °C). Ref : colonnes Tin/Tout par ligne."""
+    """Cartes 2D Plotly — E2 aux frontières (5 lignes air, 5 cols frigorigène)."""
     geom = result.geom
     vmin, vmax = _map_color_limits(result)
-    y_labels = [f"L{j + 1}" for j in range(geom.n_rows)]
+    n_rows = geom.n_rows
 
-    # --- Air : champ spatial existant ---
-    z_air = np.array(result.T_air, dtype=float)
+    # --- Air : frontières horizontales (n_rows+1), pas centres de cellules ---
+    z_air, y_air = air_boundary_field(result)
     hover_air = np.empty(z_air.shape, dtype=object)
     for i in range(z_air.shape[0]):
         for j in range(z_air.shape[1]):
             v = z_air[i, j]
             if np.isfinite(v):
-                hover_air[i, j] = f"Air<br>L{i + 1}, col {j}<br>T = {v:.1f} °C"
+                side = "E2" if j < geom.e2_cols else "E1"
+                hover_air[i, j] = (
+                    f"Air {side}<br>{y_air[i]}<br>col {j}<br>T = {v:.1f} °C"
+                )
             else:
                 hover_air[i, j] = "Gap"
     x_air = [f"E2-{c}" for c in range(geom.e2_cols)]
@@ -323,9 +332,12 @@ def make_temperature_maps_plotly(result: SimulationResult):
     x_air += [f"E1-{c}" for c in range(geom.e1_cols)]
     fig_air = _plotly_heatmap(
         z_air,
-        title="Carte air (°C) — F1↓ E2, F3↑ E1 — survol : T à 0,1 °C",
+        title=(
+            "Carte air (°C) — frontières entre cellules "
+            f"({n_rows + 1} lignes : Tin, inter, Tout) — F1↓ E2, F3↑ E1"
+        ),
         x_labels=x_air,
-        y_labels=y_labels,
+        y_labels=y_air,
         hover=hover_air,
         vmin=vmin,
         vmax=vmax,
@@ -333,38 +345,40 @@ def make_temperature_maps_plotly(result: SimulationResult):
         gap_x1=geom.e2_cols + geom.gap_cols - 0.5,
     )
 
-    # --- Frigorigène : champ + colonne Tin/Tout par échangeur ---
+    # --- Frigorigène : E2 = e2_cols+1 frontières verticales ; E1 = cellules + IO ---
     ends = refrigerant_row_endpoints(result)
-    # Layout : [IO_E2 | E2 cells | gap | E1 cells | IO_E1]
-    n_rows = geom.n_rows
-    io_e2 = np.full(n_rows, np.nan)
+    e2_b = e2_refrigerant_boundary_field(result)  # (n_rows, e2_cols+1)
+    n_e2_b = geom.e2_cols + 1
+
     io_e1 = np.full(n_rows, np.nan)
-    hover_io_e2 = np.empty(n_rows, dtype=object)
     hover_io_e1 = np.empty(n_rows, dtype=object)
-    for row, t_in, t_out in ends["E2"]:
-        io_e2[row] = 0.5 * (t_in + t_out)
-        hover_io_e2[row] = (
-            f"E2 L{row + 1} (bloc)<br>Tin = {t_in:.1f} °C<br>Tout = {t_out:.1f} °C"
-        )
     for row, t_in, t_out in ends["E1"]:
         io_e1[row] = 0.5 * (t_in + t_out)
         hover_io_e1[row] = (
             f"E1 L{row + 1} (bloc)<br>Tin = {t_in:.1f} °C<br>Tout = {t_out:.1f} °C"
         )
 
-    z_ref = np.full((n_rows, 1 + geom.e2_cols + geom.gap_cols + geom.e1_cols + 1), np.nan)
+    # Layout : [E2 boundaries (5) | gap | E1 cells | IO_E1]
+    z_ref = np.full(
+        (n_rows, n_e2_b + geom.gap_cols + geom.e1_cols + 1),
+        np.nan,
+    )
     hover_ref = np.empty(z_ref.shape, dtype=object)
     hover_ref[:] = "Gap"
 
-    z_ref[:, 0] = io_e2
-    hover_ref[:, 0] = hover_io_e2
-    z_ref[:, 1 : 1 + geom.e2_cols] = result.T_ref_e2
+    z_ref[:, 0:n_e2_b] = e2_b
+    # Libellés spatiaux gauche → droite (inlet / inter-cellules / outlet)
+    e2_x_labels = ["E2-G"] + [f"E2-c{c}|c{c + 1}" for c in range(geom.e2_cols - 1)]
+    e2_x_labels += ["E2-D"]
     for i in range(n_rows):
-        for c in range(geom.e2_cols):
-            v = float(result.T_ref_e2[i, c])
-            hover_ref[i, 1 + c] = f"Ref E2<br>L{i + 1}, col {c}<br>T = {v:.1f} °C"
-    # gap stays nan
-    c0 = 1 + geom.e2_cols + geom.gap_cols
+        for c in range(n_e2_b):
+            v = float(e2_b[i, c])
+            hover_ref[i, c] = (
+                f"Ref E2 frontière<br>L{i + 1}, {e2_x_labels[c]}"
+                f"<br>T = {v:.1f} °C"
+            )
+
+    c0 = n_e2_b + geom.gap_cols
     z_ref[:, c0 : c0 + geom.e1_cols] = result.T_ref_e1
     for i in range(n_rows):
         for c in range(geom.e1_cols):
@@ -373,21 +387,24 @@ def make_temperature_maps_plotly(result: SimulationResult):
     z_ref[:, -1] = io_e1
     hover_ref[:, -1] = hover_io_e1
 
-    x_ref = ["E2 IO"]
-    x_ref += [f"E2-{c}" for c in range(geom.e2_cols)]
+    x_ref = list(e2_x_labels)
     x_ref += [f"g{c}" for c in range(geom.gap_cols)]
     x_ref += [f"E1-{c}" for c in range(geom.e1_cols)]
     x_ref += ["E1 IO"]
+    y_ref = [f"L{j + 1}" for j in range(n_rows)]
     fig_ref = _plotly_heatmap(
         z_ref,
-        title="Carte frigorigène (°C) — colonnes IO = Tin/Tout par ligne (survol)",
+        title=(
+            "Carte frigorigène (°C) — E2 : 5 colonnes aux frontières "
+            "(inlet / inter / outlet) ; E1 : cellules + IO"
+        ),
         x_labels=x_ref,
-        y_labels=y_labels,
+        y_labels=y_ref,
         hover=hover_ref,
         vmin=vmin,
         vmax=vmax,
-        gap_x0=1 + geom.e2_cols - 0.5,
-        gap_x1=1 + geom.e2_cols + geom.gap_cols - 0.5,
+        gap_x0=n_e2_b - 0.5,
+        gap_x1=n_e2_b + geom.gap_cols - 0.5,
     )
     return fig_air, fig_ref
 
@@ -484,7 +501,7 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
             h_f, h_g = sat_h[0] / 1000.0, sat_h[1] / 1000.0
             ax_h.axvspan(h_f, h_g, color="#2a9d8f", alpha=0.08, label="Zone diphasique")
 
-    # Air : 5 bornes/échangeur (Tin + sorties de blocs), E2↓ puis E1↑
+    # Air : 5 frontières/échangeur (Tin + interfaces + Tout), E2↓ puis E1↑
     ax_h_air = ax_h.twiny()
     ax_h_air.plot(
         air_steps,
@@ -493,12 +510,12 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         color="#264653",
         ms=6,
         lw=1.6,
-        label="Air (bornes de blocs, E2↓ puis E1↑)",
+        label="Air (frontières de cellules, E2↓ puis E1↑)",
     )
     ax_h_air.set_xlim(-0.5, len(air_steps) - 0.5)
     ax_h_air.set_xticks(air_steps)
     ax_h_air.set_xticklabels(air_labels, fontsize=7, rotation=30, ha="left")
-    ax_h_air.set_xlabel("Parcours air (extrémités de blocs) — pas une enthalpie")
+    ax_h_air.set_xlabel("Parcours air (frontières Tin/inter/Tout) — pas une enthalpie")
 
     th_ylo, th_yhi = _shared_temperature_ylim(T_ref_th, T_ref_path, T_air_ends)
     ax_h.set_ylim(th_ylo, th_yhi)
@@ -513,7 +530,7 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     ax_h.legend(handles_h + handles_a, labels_h + labels_a, loc="best", fontsize=7)
 
     fig.suptitle(
-        "Simulation Échangeur — E2 4×4 | gap | E1 4×16",
+        "Simulation Échangeur — E2 frontières 5×5 (air×ref) | gap | E1 4×16",
         fontsize=11,
     )
     return fig
@@ -602,8 +619,10 @@ def main() -> None:
     st.plotly_chart(fig_air, width="stretch")
     st.plotly_chart(fig_ref, width="stretch")
     st.caption(
-        "Frigorigène : colonnes **E2 IO** / **E1 IO** = Tin et Tout de chaque ligne "
-        "(bloc) du serpentin — visibles au survol."
+        "E2 : températures aux **frontières** (pas aux centres) — "
+        f"**{result.geom.n_rows + 1} lignes air** (Tin, inter-cellules, Tout) et "
+        f"**{result.geom.e2_cols + 1} colonnes frigorigène** (bords G/D + interfaces). "
+        "E1 frigorigène : cellules + colonne **E1 IO** (Tin/Tout au survol)."
     )
 
     fig = make_results_figure(result)
@@ -625,8 +644,19 @@ if __name__ == "__main__":
         T_ends, labels = air_block_endpoint_path(res)
         assert len(T_ends) == 2 * (res.geom.n_rows + 1), "expected 5 endpoints × 2 exchangers"
         assert labels[0] == "E2-in" and labels[5] == "E1-in"
+        air_b, air_ylab = air_boundary_field(res)
+        assert air_b.shape == (res.geom.n_rows + 1, res.geom.total_plot_cols)
+        assert len(air_ylab) == res.geom.n_rows + 1
+        assert np.allclose(air_b[0, 0], res.config.air.T_F1_in)
+        e2_b = e2_refrigerant_boundary_field(res)
+        assert e2_b.shape == (res.geom.n_rows, res.geom.e2_cols + 1)
+        assert np.all(np.isfinite(e2_b))
         ends = refrigerant_row_endpoints(res)
         assert len(ends["E1"]) == res.geom.n_rows and len(ends["E2"]) == res.geom.n_rows
+        # E2 : Tin/Tout de ligne aux bords G/D (selon sens serpentin)
+        for row, t_in, t_out in ends["E2"]:
+            assert np.isclose(t_in, e2_b[row, 0]) or np.isclose(t_in, e2_b[row, -1])
+            assert np.isclose(t_out, e2_b[row, 0]) or np.isclose(t_out, e2_b[row, -1])
         # Cas bas débit (3 g/s) : bornes T_ref ≥ T_air et cohérence T / T–h
         from simulation import RefrigerantInput, AirInput
 
