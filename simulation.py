@@ -517,6 +517,29 @@ def temperatures_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.nd
     return T_air, T_ref
 
 
+def air_row_mean_path(result: SimulationResult) -> Tuple[np.ndarray, List[str]]:
+    """Évolution air : 4 moyennes de ligne E2 (F1↓) puis 4 E1 (F3↑) — 8 points."""
+    geom = result.geom
+    labels: List[str] = []
+    temps: List[float] = []
+    # E2 : F1 haut → bas
+    for row in range(geom.n_rows):
+        temps.append(float(np.mean(result.T_air_e2[row, :])))
+        labels.append(f"E2-L{row + 1}")
+    # E1 : F3 bas → haut
+    for row in range(geom.n_rows - 1, -1, -1):
+        temps.append(float(np.mean(result.T_air_e1[row, :])))
+        labels.append(f"E1-L{row + 1}")
+    return np.asarray(temps, dtype=float), labels
+
+
+def refrigerant_th_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.ndarray]:
+    """Points (h [kJ/kg], T [°C]) frigorigène, une paire par cellule du serpentin."""
+    _, T_ref = temperatures_along_path(result)
+    h_kj = np.asarray(result.fluid.enthalpy(T_ref), dtype=float) / 1000.0
+    return h_kj, T_ref
+
+
 def format_map(data: np.ndarray, label: str) -> str:
     n_rows, n_cols = data.shape
     lines = [f"{label} [{n_rows}×{n_cols}] :"]

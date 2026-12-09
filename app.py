@@ -21,8 +21,10 @@ from simulation import (
     RefrigerantInput,
     SimulationConfig,
     SimulationResult,
+    air_row_mean_path,
     describe_outputs,
     list_fluids,
+    refrigerant_th_along_path,
     solve,
     temperatures_along_path,
 )
@@ -145,14 +147,16 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     # Frontière E1 → E2 le long du serpentin (première cellule E2)
     e2_start = next((i for i, cell in enumerate(path) if cell[0] != E1), None)
 
-    T_op_min = min(result.config.refrigerant.T_in, o.T_ref_out)
-    T_op_max = max(result.config.refrigerant.T_in, o.T_ref_out)
+    h_ref_path, T_ref_th = refrigerant_th_along_path(result)
+    T_air_rows, air_labels = air_row_mean_path(result)
+    air_steps = np.arange(len(T_air_rows))
+
+    T_op_min = float(min(np.min(T_ref_th), np.min(T_air_rows), result.config.refrigerant.T_in))
+    T_op_max = float(max(np.max(T_ref_th), np.max(T_air_rows), o.T_ref_out))
     margin = max(5.0, 0.25 * (T_op_max - T_op_min + 1e-6))
     T_curve_min = T_op_min - margin - 10.0
     T_curve_max = T_op_max + margin + 10.0
     T_iso, h_iso = fluid.isobar_enthalpy_curve(T_curve_min, T_curve_max)
-    h_in = float(np.asarray(fluid.enthalpy(result.config.refrigerant.T_in))) / 1000.0
-    h_out = float(np.asarray(fluid.enthalpy(o.T_ref_out))) / 1000.0
 
     fig = plt.figure(figsize=(14, 8), constrained_layout=True)
     gs = fig.add_gridspec(2, 2, width_ratios=[1.4, 1.0])
@@ -205,6 +209,7 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     ax_ref.grid(True, alpha=0.3)
     ax_ref.legend(loc="best", fontsize=8)
 
+    # --- Diagramme T–h : frigorigène (h réel) + air (axe X secondaire = parcours) ---
     ax_h.plot(
         h_iso,
         T_iso,
@@ -212,7 +217,7 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         lw=2.0,
         label=f"Isobare P={fluid.pressure_Pa / 1e5:.2f} bar",
     )
-    T_band = np.linspace(T_op_min, T_op_max, 50)
+    T_band = np.linspace(float(np.min(T_ref_th)), float(np.max(T_ref_th)), 50)
     h_band = np.asarray(fluid.enthalpy(T_band), dtype=float) / 1000.0
     ax_h.fill_betweenx(
         T_band,
@@ -220,15 +225,16 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         h_band.max() + 5,
         color="#f4a261",
         alpha=0.25,
-        label="Plage opératoire",
+        label="Plage opératoire ref.",
     )
     ax_h.plot(
-        [h_in, h_out],
-        [result.config.refrigerant.T_in, o.T_ref_out],
+        h_ref_path,
+        T_ref_th,
         "o-",
         color="#e76f51",
-        lw=2,
-        label="Entrée → sortie",
+        ms=3.0,
+        lw=1.6,
+        label="Frigorigène (1 pt / cellule)",
     )
     sat = fluid.saturation_temperatures()
     if sat is not None:
@@ -237,11 +243,34 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         if abs(t_v - t_l) > 0.05:
             ax_h.axhline(t_v, color="#2a9d8f", ls="--", lw=1.0)
 
-    ax_h.set_xlabel("Enthalpie h [kJ/kg]")
+    # Air : pas d'enthalpie frigorigène — axe X supérieur = étape de parcours (8 pts)
+    ax_h_air = ax_h.twiny()
+    ax_h_air.plot(
+        air_steps,
+        T_air_rows,
+        "s--",
+        color="#264653",
+        ms=6,
+        lw=1.6,
+        label="Air (moy. ligne, E2↓ puis E1↑)",
+    )
+    ax_h_air.set_xlim(-0.5, len(air_steps) - 0.5)
+    ax_h_air.set_xticks(air_steps)
+    ax_h_air.set_xticklabels(air_labels, fontsize=7, rotation=30, ha="left")
+    ax_h_air.set_xlabel("Parcours air (moyenne T par ligne) — pas une enthalpie")
+
+    th_ylo, th_yhi = _shared_temperature_ylim(T_ref_th, T_air_rows)
+    ax_h.set_ylim(th_ylo, th_yhi)
+
+    ax_h.set_xlabel("Enthalpie frigorigène h [kJ/kg]")
     ax_h.set_ylabel("Température [°C]")
-    ax_h.set_title(f"Diagramme enthalpique — {fluid.label} ({fluid.backend})")
+    ax_h.set_title(f"Diagramme T–h — {fluid.label} ({fluid.backend})")
     ax_h.grid(True, alpha=0.3)
-    ax_h.legend(loc="best", fontsize=8)
+
+    # Légende combinée (deux axes)
+    handles_h, labels_h = ax_h.get_legend_handles_labels()
+    handles_a, labels_a = ax_h_air.get_legend_handles_labels()
+    ax_h.legend(handles_h + handles_a, labels_h + labels_a, loc="best", fontsize=7)
 
     fig.suptitle(
         "Simulation Échangeur — E2 4×4 | gap | E1 4×16",
