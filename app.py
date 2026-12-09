@@ -238,12 +238,13 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     n_cells = len(path)
     cell_idx = np.arange(n_cells)
     T_air_path, T_ref_path = temperatures_along_path(result)
-    y_lo, y_hi = _shared_temperature_ylim(T_air_path, T_ref_path)
 
     # Frontière E1 → E2 le long du serpentin (première cellule E2)
     e2_start = next((i for i, cell in enumerate(path) if cell[0] != E1), None)
 
     h_ref_path, T_ref_th = refrigerant_th_along_path(result)
+    # Même état solveur : T-plot et T–h partagent T_ref (h persisté → T(h,P))
+    y_lo, y_hi = _shared_temperature_ylim(T_air_path, T_ref_path, T_ref_th)
     T_air_rows, air_labels = air_row_mean_path(result)
     air_steps = np.arange(len(T_air_rows))
 
@@ -338,6 +339,8 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     ax_T.set_title("T air & frigorigène (°C) — même indice cellule (ΔT)")
     ax_T.grid(True, alpha=0.3)
     ax_T.legend(loc="best", fontsize=8)
+    # Bornes : T_ref reste du côté amont de T_air (pas de croisement cellulaire).
+    # Un réchauffage local le long du serpentin reste possible si T_air non monotone.
 
     # --- Diagramme T–h : isobare continue + parcours bilan énergétique ---
     ax_h.plot(
@@ -354,7 +357,7 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         color="#e76f51",
         ms=3.0,
         lw=1.6,
-        label="Frigorigène (h bilan, 1 pt / cellule)",
+        label="Frigorigène (h solveur, 1 pt / cellule)",
     )
     sat = fluid.saturation_temperatures()
     if sat is not None:
@@ -383,7 +386,7 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     ax_h_air.set_xticklabels(air_labels, fontsize=7, rotation=30, ha="left")
     ax_h_air.set_xlabel("Parcours air (moyenne T par ligne) — pas une enthalpie")
 
-    th_ylo, th_yhi = _shared_temperature_ylim(T_ref_th, T_air_rows)
+    th_ylo, th_yhi = _shared_temperature_ylim(T_ref_th, T_ref_path, T_air_rows)
     ax_h.set_ylim(th_ylo, th_yhi)
 
     ax_h.set_xlabel("Enthalpie frigorigène h [kJ/kg]")
@@ -444,7 +447,10 @@ def main() -> None:
     st.title("Simulation Échangeur")
     st.caption(
         "Deux échangeurs à tubes ailettés (E2 4×4 | gap | E1 4×16) — "
-        "régime permanent, serpentin frigorigène + flux air F1/F2/F3."
+        "régime permanent, serpentin frigorigène + flux air F1/F2/F3. "
+        "Par cellule : T_ref reste entre T amont et T_air (pas de croisement). "
+        "Un réchauffage local le long du parcours est possible si T_air "
+        "n'est pas monotone (géométrie serpentin E1→E2)."
     )
 
     config = build_config_from_sidebar()
@@ -491,6 +497,27 @@ if __name__ == "__main__":
         assert fig is not None
         assert np.isfinite(res.outputs.T_F3_out)
         plt.close(fig)
+        # Cas bas débit (3 g/s) : bornes T_ref ≥ T_air et cohérence T / T–h
+        from simulation import RefrigerantInput, AirInput
+
+        cfg_lo = SimulationConfig(
+            refrigerant=RefrigerantInput(mass_flow=0.003),
+            air=AirInput(T_F1_in=-10.0, T_F2_in=18.0),
+        )
+        res_lo = run_solve(cfg_lo)
+        T_air_p, T_ref_p = temperatures_along_path(res_lo)
+        h_p, T_th_p = refrigerant_th_along_path(res_lo)
+        assert np.all(T_ref_p >= T_air_p - 1e-4), "T_ref < T_air at 3 g/s"
+        assert float(np.max(np.abs(T_ref_p - T_th_p))) < 0.05, "T vs T–h mismatch"
+        assert float(np.max(np.diff(T_ref_p))) < 0.05, "unexpected T_ref rise"
+        fig2 = make_results_figure(res_lo)
+        plt.close(fig2)
         print("SMOKE_OK", describe_outputs(res).splitlines()[0])
+        print(
+            "SMOKE_3GS_OK",
+            f"T_out={res_lo.outputs.T_ref_out:.2f}",
+            f"|T-Th|_max={np.max(np.abs(T_ref_p - T_th_p)):.3e}",
+            f"viol={(T_ref_p < T_air_p - 1e-6).sum()}",
+        )
     else:
         main()

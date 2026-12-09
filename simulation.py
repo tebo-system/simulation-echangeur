@@ -820,6 +820,10 @@ class SimulationResult:
     T_ref_e1: np.ndarray
     T_air_e2: np.ndarray
     T_ref_e2: np.ndarray
+    h_ref_e1: np.ndarray
+    """Enthalpie frigorigène [J/kg] par cellule E1 (même indexation que T_ref_e1)."""
+    h_ref_e2: np.ndarray
+    """Enthalpie frigorigène [J/kg] par cellule E2 (même indexation que T_ref_e2)."""
 
     @property
     def T_mean(self) -> np.ndarray:
@@ -841,6 +845,43 @@ def _active_cells(geom: Geometry) -> List[Cell]:
     return cells
 
 
+def _mono_enthalpy_at_T(fluid: FluidState, T_C: float, *, liquid: bool) -> float:
+    """h(T,P) mono-phasique [J/kg], en évitant la singularité exacte T=Tsat."""
+    sat = fluid.saturation_temperatures()
+    t_eps = 1e-2
+    T_use = float(T_C)
+    if sat is not None:
+        t_l, t_v = sat
+        if liquid:
+            T_use = min(T_use, t_l - t_eps)
+        else:
+            T_use = max(T_use, t_v + t_eps)
+    if fluid.backend == "CoolProp":
+        from CoolProp.CoolProp import PropsSI
+
+        try:
+            return float(
+                PropsSI(
+                    "H",
+                    "T",
+                    T_use + 273.15,
+                    "P",
+                    fluid.pressure_Pa,
+                    fluid.coolprop_name,
+                )
+            )
+        except Exception:
+            pass
+    href = 200_000.0
+    return href + max(fluid.cp, 1e-9) * T_use
+
+
+def _clamp_T_between(T: float, T_a: float, T_b: float) -> float:
+    """Clamp T dans l'intervalle fermé [min(T_a,T_b), max(T_a,T_b)]."""
+    lo, hi = (T_a, T_b) if T_a <= T_b else (T_b, T_a)
+    return float(min(max(T, lo), hi))
+
+
 def _solve_cell_outlet_state(
     fluid: FluidState,
     h_up: float,
@@ -851,30 +892,42 @@ def _solve_cell_outlet_state(
     """Bilan cellule : ṁ·(h_up − h) = ha·(T(h,P) − T_air). Retourne (h, T) sortie.
 
     Priorité au palier diphasique (T = Tsat) ; sinon branche mono via T(h,P).
+
+    Invariants physiques (échangeur : le frigorigène et l'air s'équilibrent) :
+    - T_out est toujours entre T_up et T_air (jamais au-delà de T_air) ;
+    - le bracket de recherche couvre h(T_air)↔h_up, pas un span arbitraire trop court
+      (sinon Brent rate la racine et l'ancien fallback cp vapeur faisait T ≪ T_air).
     """
     m_dot = max(float(m_dot), 1e-12)
     coef = float(ha) / m_dot  # J/(kg·K)
     sat = fluid.saturation_temperatures()
     sat_h = fluid.saturation_enthalpies()
+    T_air = float(T_air)
+    h_up = float(h_up)
 
-    # Sans dôme (fallback cp) : modèle linéaire équivalent
+    # Sans dôme (fallback cp) : modèle linéaire équivalent NTU
     if sat is None or sat_h is None:
         href = 200_000.0
         cp = max(fluid.cp, 1e-9)
-        T_up = (float(h_up) - href) / cp
+        T_up = (h_up - href) / cp
         C = m_dot * cp
         T = (C * T_up + ha * T_air) / (C + ha)
+        T = _clamp_T_between(T, T_up, T_air)
         h = href + cp * T
         return float(h), float(T)
 
     h_f, h_g = sat_h
     tsat = 0.5 * (sat[0] + sat[1])
-    target = float(h_up) + coef * float(T_air)
+    T_up = float(fluid.temperature_from_enthalpy(h_up))
+    if abs(T_up - T_air) < 1e-9:
+        return h_up, T_up
+
+    target = h_up + coef * T_air
 
     # Candidat diphasique (T fixe = Tsat) — forme fermée
-    h_tp = float(h_up) - coef * (tsat - float(T_air))
+    h_tp = h_up - coef * (tsat - T_air)
     if h_f <= h_tp <= h_g:
-        return h_tp, tsat
+        return float(h_tp), float(tsat)
 
     def f_res(h: float) -> float:
         return h + coef * float(fluid.temperature_from_enthalpy(h)) - target
@@ -889,12 +942,11 @@ def _solve_cell_outlet_state(
             return None
         if flo * fhi > 0:
             return None
-        # Dichotomie (évite dépendance optimize pour un scalaire borné)
         lo, hi = h_lo, h_hi
-        for _ in range(60):
+        for _ in range(80):
             mid = 0.5 * (lo + hi)
             fm = f_res(mid)
-            if not np.isfinite(fm) or abs(fm) < 1e-6 or hi - lo < 1e-4:
+            if not np.isfinite(fm) or abs(fm) < 1e-4 or hi - lo < 1e-3:
                 return mid
             if flo * fm <= 0:
                 hi, fhi = mid, fm
@@ -902,28 +954,97 @@ def _solve_cell_outlet_state(
                 lo, flo = mid, fm
         return 0.5 * (lo + hi)
 
-    # Branche vapeur (h ≥ h_g)
-    if h_tp > h_g:
-        span = max(abs(coef) * 80.0, abs(float(h_up) - h_g), 5e3)
-        h_v = _brent_on(h_g, max(float(h_up), h_g) + span)
-        if h_v is not None and h_v >= h_g - 1e-3:
-            return float(h_v), float(fluid.temperature_from_enthalpy(h_v))
-        # Secours : cp vapeur autour de Tsat
-        T = (float(h_up) / max(fluid.cp, 1e-9) + coef * T_air) / (1.0 + coef / max(fluid.cp, 1e-9))
-        # ré-exprimer via h = h_g + cp*(T - Tsat) si T>Tsat
-        if T >= tsat:
-            h = h_g + max(fluid.cp, 1e-9) * (T - tsat)
-            return float(h), float(T)
-        return h_g, tsat
+    def _ntu_fallback(*, liquid: bool) -> Tuple[float, float]:
+        """Secours NTU local : T entre T_up et T_air, h = h_mono(T)."""
+        cp = max(fluid.cp, 1e-9)
+        # cp local plus réaliste près de T_up
+        try:
+            from CoolProp.CoolProp import PropsSI
 
-    # Branche liquide (h ≤ h_f)
-    span = max(abs(coef) * 80.0, abs(h_f - float(h_up)), 5e3)
-    h_l = _brent_on(h_f - span, h_f)
-    if h_l is not None and h_l <= h_f + 1e-3:
-        return float(h_l), float(fluid.temperature_from_enthalpy(h_l))
-    T = tsat + (h_tp - h_f) / max(fluid.cp, 1e-9)
-    h = h_f + max(fluid.cp, 1e-9) * (T - tsat)
-    return float(h), float(T)
+            T_prop = T_up
+            if liquid:
+                T_prop = min(T_prop, tsat - 1e-2)
+            else:
+                T_prop = max(T_prop, tsat + 1e-2)
+            cp = max(
+                float(
+                    PropsSI(
+                        "Cpmass",
+                        "T",
+                        T_prop + 273.15,
+                        "P",
+                        fluid.pressure_Pa,
+                        fluid.coolprop_name,
+                    )
+                ),
+                1e-9,
+            )
+        except Exception:
+            pass
+        T = (m_dot * cp * T_up + ha * T_air) / (m_dot * cp + ha)
+        T = _clamp_T_between(T, T_up, T_air)
+        h = _mono_enthalpy_at_T(fluid, T, liquid=liquid)
+        return float(h), float(T)
+
+    def _finish(h: float, *, liquid: bool) -> Tuple[float, float]:
+        T = float(fluid.temperature_from_enthalpy(h))
+        T_c = _clamp_T_between(T, T_up, T_air)
+        if abs(T_c - T) > 1e-6:
+            # Recaler h sur la borne physique (typiquement T_air)
+            if abs(T_c - T_air) <= abs(T_c - T_up):
+                h = _mono_enthalpy_at_T(fluid, T_c, liquid=liquid)
+            else:
+                h = h_up
+            T = T_c
+        return float(h), float(T)
+
+    # Branche vapeur (h ≥ h_g) : bracket entre h_up et h_eq(T_air) côté vapeur
+    if h_tp > h_g:
+        if T_up > T_air:
+            h_hi = max(h_up, h_g)
+            h_eq = _mono_enthalpy_at_T(fluid, T_air, liquid=False)
+            h_lo = min(h_eq, h_hi) - abs(coef) * 5.0 - 1e3
+            h_lo = max(h_lo, h_g)
+        else:
+            h_lo = max(h_up, h_g)
+            h_eq = _mono_enthalpy_at_T(fluid, T_air, liquid=False)
+            h_hi = max(h_eq, h_lo) + abs(coef) * 5.0 + 1e3
+        # Élargir si pas de changement de signe
+        for _ in range(25):
+            h_v = _brent_on(h_lo, h_hi)
+            if h_v is not None and h_v >= h_g - 1e-3:
+                return _finish(h_v, liquid=False)
+            if T_up > T_air:
+                h_lo -= abs(coef) * 20.0 + 5e3
+                h_lo = max(h_lo, h_g) if h_lo > h_g else h_lo
+                # si on descend sous h_g, laisser le TP / liquide gérer ailleurs
+                if h_lo < h_g:
+                    break
+            else:
+                h_hi += abs(coef) * 20.0 + 5e3
+        return _ntu_fallback(liquid=False)
+
+    # Branche liquide (h ≤ h_f) : bracket h(T_air)_liq ↔ min(h_up, h_f)
+    if T_up > T_air:
+        h_hi = min(h_up, h_f)
+        h_eq = _mono_enthalpy_at_T(fluid, T_air, liquid=True)
+        h_lo = min(h_eq, h_hi) - abs(coef) * 5.0 - 1e3
+    else:
+        h_lo = min(h_up, h_f)
+        h_eq = _mono_enthalpy_at_T(fluid, T_air, liquid=True)
+        h_hi = max(h_eq, h_lo) + abs(coef) * 5.0 + 1e3
+        h_hi = min(h_hi, h_f) if h_hi < h_f or h_lo < h_f else h_hi
+
+    for _ in range(25):
+        h_l = _brent_on(h_lo, h_hi)
+        if h_l is not None and h_l <= h_f + 1e-3:
+            return _finish(h_l, liquid=True)
+        if T_up > T_air:
+            h_lo -= abs(coef) * 20.0 + 5e3
+        else:
+            h_hi += abs(coef) * 20.0 + 5e3
+            h_hi = min(h_hi, h_f)
+    return _ntu_fallback(liquid=True)
 
 
 def _solve_air_given_T_ref(
@@ -1072,18 +1193,23 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     T_ref_e1 = np.zeros_like(T_air_e1)
     T_air_e2 = np.zeros((geom.n_rows, geom.e2_cols))
     T_ref_e2 = np.zeros_like(T_air_e2)
+    h_ref_e1 = np.zeros_like(T_air_e1)
+    h_ref_e2 = np.zeros_like(T_air_e2)
 
     for cell, ta, tr in zip(cells, T_air_vec, T_ref_vec):
         gcol, grow = geom.to_global(cell)
         T_air_plot[grow, gcol] = ta
         T_ref_plot[grow, gcol] = tr
         ex, col, row = cell
+        hk = float(h_cell[index[cell]])
         if ex == E1:
             T_air_e1[row, col] = ta
             T_ref_e1[row, col] = tr
+            h_ref_e1[row, col] = hk
         else:
             T_air_e2[row, col] = ta
             T_ref_e2[row, col] = tr
+            h_ref_e2[row, col] = hk
 
     T_F1_out = float(np.mean(T_air_e2[bottom, :]))
     T_F3_in = (air.C_F1 * T_F1_out + air.C_F2 * air.T_F2_in) / air.C_F3
@@ -1122,6 +1248,8 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
         T_ref_e1=T_ref_e1,
         T_air_e2=T_air_e2,
         T_ref_e2=T_ref_e2,
+        h_ref_e1=h_ref_e1,
+        h_ref_e2=h_ref_e2,
     )
 
 
@@ -1144,6 +1272,19 @@ def temperatures_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.nd
     return T_air, T_ref
 
 
+def enthalpies_along_path(result: SimulationResult) -> np.ndarray:
+    """Enthalpies frigorigène [J/kg] le long du serpentin (état solveur)."""
+    n = len(result.path)
+    h = np.empty(n, dtype=float)
+    for i, cell in enumerate(result.path):
+        ex, col, row = cell
+        if ex == E1:
+            h[i] = result.h_ref_e1[row, col]
+        else:
+            h[i] = result.h_ref_e2[row, col]
+    return h
+
+
 def air_row_mean_path(result: SimulationResult) -> Tuple[np.ndarray, List[str]]:
     """Évolution air : 4 moyennes de ligne E2 (F1↓) puis 4 E1 (F3↑) — 8 points."""
     geom = result.geom
@@ -1163,24 +1304,20 @@ def air_row_mean_path(result: SimulationResult) -> Tuple[np.ndarray, List[str]]:
 def refrigerant_th_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.ndarray]:
     """Points (h [kJ/kg], T [°C]) frigorigène le long du serpentin.
 
-    h est intégré par bilan énergétique cellulaire à partir de h(T_in, P).
-    T est reconstruite par ``temperature_from_enthalpy`` (palier Tsat si
-    h_f ≤ h ≤ h_g) pour coller au dôme isobare — pas le T cp-only brut.
+    Utilise les enthalpies persistées par le solveur (même état que ``T_ref``),
+    avec T = ``temperature_from_enthalpy(h)`` (palier Tsat si h_f ≤ h ≤ h_g).
+    Évite de ré-intégrer ha·(T_ref−T_air) en post-traitement, source d'écarts
+    T-plot vs T–h lorsque T_ref était incohérent.
     """
-    T_air, T_ref = temperatures_along_path(result)
+    _, T_ref = temperatures_along_path(result)
+    h = enthalpies_along_path(result)
     fluid = result.fluid
-    m = max(result.config.refrigerant.mass_flow, 1e-12)
-    ha = result.config.heat_transfer.h * result.config.heat_transfer.area
-    h_in = float(fluid.enthalpy(result.config.refrigerant.T_in))
-    h = np.empty(len(T_ref), dtype=float)
-    T_th = np.empty(len(T_ref), dtype=float)
-    h_prev = h_in
-    for i in range(len(T_ref)):
-        # Q quittant le frigorigène dans la cellule i [W]
-        q_cell = ha * (float(T_ref[i]) - float(T_air[i]))
-        h_prev = h_prev - q_cell / m
-        h[i] = h_prev
-        T_th[i] = float(fluid.temperature_from_enthalpy(h_prev))
+    T_th = np.empty(len(h), dtype=float)
+    for i, hi in enumerate(h):
+        T_th[i] = float(fluid.temperature_from_enthalpy(float(hi)))
+    # Garde-fou : si h manquant (ancien résultat), retomber sur T_ref solveur
+    if not np.all(np.isfinite(h)) or np.allclose(h, 0.0):
+        return h / 1000.0, T_ref
     return h / 1000.0, T_th
 
 

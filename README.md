@@ -34,7 +34,12 @@ lignes  [ E2 4×4 ]  [ gap ]  [ E1 4×16 ]
 
 ### Modèle cellulaire
 
-Chaque cellule couple air et frigorigène par convection `h` et surface `area`. Le système linéaire global (SciPy) donne les cartes 2D `T_air` et `T_ref`.
+Chaque cellule couple air et frigorigène par convection `h` et surface `area`.
+Amorçage linéaire (cp constant), puis itération enthalpie : bilan
+`ṁ·Δh = ha·(T(h,P)−T_air)` avec palier Tsat en diphasique. Par cellule,
+`T_ref` reste entre `T` amont et `T_air` (pas de croisement). Un réchauffage
+local le long du serpentin reste possible si `T_air` n'est pas monotone
+(parcours E1→E2). Les courbes T et T–h partagent le même état `(h,T)` solveur.
 
 ## Entrées / sorties configurables
 
