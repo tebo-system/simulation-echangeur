@@ -127,8 +127,8 @@ class FluidState:
 
 def make_fluid_state(
     fluid: str = DEFAULT_FLUID,
-    pressure_Pa: float = 500_000.0,
-    T_ref_C: float = 5.0,
+    pressure_Pa: float = 1_800_000.0,
+    T_ref_C: float = 80.0,
 ) -> FluidState:
     """Construit l'état fluide (CoolProp prioritaire, sinon table)."""
     name = resolve_fluid_name(fluid)
@@ -221,18 +221,18 @@ def build_refrigerant_serpentine(geom: Geometry) -> List[Cell]:
 @dataclass
 class RefrigerantInput:
     fluid: str = DEFAULT_FLUID
-    T_in: float = 5.0
+    T_in: float = 80.0
     """Température d'entrée [°C]."""
     mass_flow: float = 0.03
     """Débit massique [kg/s]."""
-    pressure_Pa: float = 500_000.0
+    pressure_Pa: float = 1_800_000.0
     """Pression du circuit frigorigène [Pa] (uniforme)."""
 
 
 @dataclass
 class AirInput:
-    T_F1_in: float = 35.0
-    T_F2_in: float = 28.0
+    T_F1_in: float = -10.0
+    T_F2_in: float = 18.0
     C_F1: float = 25.0
     """Débit-capacité F1 = ṁ·cp [W/K]."""
     C_F2: float = 15.0
@@ -313,13 +313,13 @@ def config_from_dict(data: dict) -> SimulationConfig:
     return SimulationConfig(
         refrigerant=RefrigerantInput(
             fluid=str(ref_d.get("fluid", DEFAULT_FLUID)),
-            T_in=float(ref_d.get("T_in", 5.0)),
+            T_in=float(ref_d.get("T_in", 80.0)),
             mass_flow=float(ref_d.get("mass_flow", 0.03)),
-            pressure_Pa=float(ref_d.get("pressure_Pa", 500_000.0)),
+            pressure_Pa=float(ref_d.get("pressure_Pa", 1_800_000.0)),
         ),
         air=AirInput(
-            T_F1_in=float(air_d.get("T_F1_in", 35.0)),
-            T_F2_in=float(air_d.get("T_F2_in", 28.0)),
+            T_F1_in=float(air_d.get("T_F1_in", -10.0)),
+            T_F2_in=float(air_d.get("T_F2_in", 18.0)),
             C_F1=float(air_d.get("C_F1", 25.0)),
             C_F2=float(air_d.get("C_F2", 15.0)),
             cp_air=float(air_d.get("cp_air", 1005.0)),
@@ -354,6 +354,14 @@ class SimulationOutputs:
     T_F1_out: float
     T_ref_out: float
     T_F3_in: float
+    Q_ref_W: float = 0.0
+    """Puissance échangée [W] cohérente avec le solveur : ṁ·cp·(T_in − T_out). >0 si le fluide se refroidit."""
+    Q_air_W: float = 0.0
+    """Puissance côté air [W] : C_F1·(T_F1_out−T_F1_in) + C_F3·(T_F3_out−T_F3_in). >0 si l'air se réchauffe."""
+    Q_enthalpy_W: float = 0.0
+    """ṁ·(h_in − h_out) via CoolProp/fallback à P circuit (info ; peut différer du modèle cp constant)."""
+    Q_method: str = "cp_dT"
+    """Méthode affichée pour Q_ref : \"cp_dT\" (solveur) ; Q_enthalpy_W reste disponible."""
 
 
 @dataclass
@@ -482,6 +490,14 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     T_F3_out = float(np.mean(T_air_e1[0, :]))
     T_ref_out = float(T_ref_vec[index[path[-1]]])
 
+    # Puissance : le solveur est à cp constant → Q_ref = ṁ·cp·ΔT (cohérent avec Q_air).
+    # ṁ·Δh CoolProp est reporté à titre informatif (écart possible hors régime idéal).
+    Q_ref_W = ref.mass_flow * fluid.cp * (ref.T_in - T_ref_out)
+    h_in = float(fluid.enthalpy(ref.T_in))
+    h_out = float(fluid.enthalpy(T_ref_out))
+    Q_enthalpy_W = ref.mass_flow * (h_in - h_out)
+    Q_air_W = air.C_F1 * (T_F1_out - air.T_F1_in) + air.C_F3 * (T_F3_out - T_F3_in)
+
     return SimulationResult(
         T_air=T_air_plot,
         T_ref=T_ref_plot,
@@ -490,7 +506,16 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
         config=config,
         fluid=fluid,
         mix=MixResult(air.C_F1, air.C_F2, air.C_F3, T_F1_out, air.T_F2_in, T_F3_in),
-        outputs=SimulationOutputs(T_F3_out, T_F1_out, T_ref_out, T_F3_in),
+        outputs=SimulationOutputs(
+            T_F3_out=T_F3_out,
+            T_F1_out=T_F1_out,
+            T_ref_out=T_ref_out,
+            T_F3_in=T_F3_in,
+            Q_ref_W=float(Q_ref_W),
+            Q_air_W=float(Q_air_W),
+            Q_enthalpy_W=float(Q_enthalpy_W),
+            Q_method="cp_dT",
+        ),
         T_air_e1=T_air_e1,
         T_ref_e1=T_ref_e1,
         T_air_e2=T_air_e2,
@@ -561,5 +586,11 @@ def describe_outputs(result: SimulationResult) -> str:
         f"Tout_F1 (bas E2)  : {o.T_F1_out:.2f} °C\n"
         f"T_mix → F3 (bas E1): {o.T_F3_in:.2f} °C (C_F3={result.mix.C_F3:.2f} W/K)\n"
         f"Tout_F3 (haut E1) : {o.T_F3_out:.2f} °C\n"
-        f"Tout_ref          : {o.T_ref_out:.2f} °C"
+        f"Tout_ref          : {o.T_ref_out:.2f} °C\n"
+        f"Q_échangé (ṁ·cp·ΔT, solveur) : {o.Q_ref_W:.1f} W  [{o.Q_method}] "
+        f"(>0 = frigorigène se refroidit)\n"
+        f"Q_air (C·ΔT)                 : {o.Q_air_W:.1f} W  "
+        f"(>0 = air se réchauffe)\n"
+        f"Q_enthalpie (ṁ·Δh CoolProp)  : {o.Q_enthalpy_W:.1f} W  "
+        f"(info ; peut différer du cp constant)"
     )

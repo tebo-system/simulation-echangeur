@@ -45,11 +45,11 @@ def build_default_config():
     return SimulationConfig(
         refrigerant=RefrigerantInput(
             fluid="R290",
-            T_in=5.0,
+            T_in=80.0,
             mass_flow=0.03,
-            pressure_Pa=500_000.0,
+            pressure_Pa=1_800_000.0,
         ),
-        air=AirInput(T_F1_in=35.0, T_F2_in=28.0, C_F1=25.0, C_F2=15.0),
+        air=AirInput(T_F1_in=-10.0, T_F2_in=18.0, C_F1=25.0, C_F2=15.0),
         heat_transfer=HeatTransferParams(h=80.0, area=0.02),
     )
 

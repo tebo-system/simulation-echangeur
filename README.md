@@ -156,8 +156,8 @@ from simulation import SimulationConfig, RefrigerantInput, AirInput, solve, list
 
 print(list_fluids())
 cfg = SimulationConfig(
-    refrigerant=RefrigerantInput(fluid="R290", T_in=5.0, mass_flow=0.03, pressure_Pa=5e5),
-    air=AirInput(T_F1_in=35.0, T_F2_in=28.0),
+    refrigerant=RefrigerantInput(fluid="R290", T_in=80.0, mass_flow=0.03, pressure_Pa=18e5),
+    air=AirInput(T_F1_in=-10.0, T_F2_in=18.0),
 )
 result = solve(cfg)
 print(result.outputs)

@@ -39,7 +39,7 @@ def build_config_from_sidebar() -> SimulationConfig:
     fluid = st.sidebar.selectbox("Fluide", fluids, index=default_idx)
     T_in = st.sidebar.number_input(
         "Tin frigorigène [°C]",
-        value=5.0,
+        value=80.0,
         step=0.5,
         format="%.2f",
     )
@@ -52,7 +52,7 @@ def build_config_from_sidebar() -> SimulationConfig:
     )
     pressure_bar = st.sidebar.number_input(
         "Pression circuit [bar]",
-        value=5.0,
+        value=18.0,
         min_value=0.01,
         step=0.1,
         format="%.2f",
@@ -61,13 +61,13 @@ def build_config_from_sidebar() -> SimulationConfig:
     st.sidebar.subheader("Air")
     T_F1_in = st.sidebar.number_input(
         "Tin F1 [°C]",
-        value=35.0,
+        value=-10.0,
         step=0.5,
         format="%.2f",
     )
     T_F2_in = st.sidebar.number_input(
         "Tin F2 [°C]",
-        value=28.0,
+        value=18.0,
         step=0.5,
         format="%.2f",
     )
@@ -286,6 +286,23 @@ def render_metrics(result: SimulationResult) -> None:
     c2.metric("T mélange → F3", f"{o.T_F3_in:.2f} °C")
     c3.metric("Tout F3 (haut E1)", f"{o.T_F3_out:.2f} °C")
     c4.metric("Tout frigorigène", f"{o.T_ref_out:.2f} °C")
+
+    p1, p2, p3 = st.columns(3)
+    p1.metric(
+        "Puissance échangée",
+        f"{o.Q_ref_W:.1f} W",
+        help="ṁ·cp·(Tin−Tout) — cohérent avec le solveur à cp constant. >0 si le frigorigène se refroidit.",
+    )
+    p2.metric(
+        "Puissance côté air",
+        f"{o.Q_air_W:.1f} W",
+        help="C_F1·ΔT_F1 + C_F3·ΔT_F3 ; doit ≈ Q échangé. >0 si l'air se réchauffe.",
+    )
+    p3.metric(
+        "ṁ·Δh (CoolProp)",
+        f"{o.Q_enthalpy_W:.1f} W",
+        help="ṁ·(h_in−h_out) à P circuit — informatif ; peut différer du modèle cp constant.",
+    )
 
 
 def run_solve(config: SimulationConfig) -> SimulationResult:
