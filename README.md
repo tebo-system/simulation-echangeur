@@ -118,13 +118,36 @@ pip install -r requirements.txt
 - Si la compilation est nécessaire : installer les outils Xcode (`xcode-select --install`) et éventuellement `brew install cmake`.  
 - Sans CoolProp, la simulation bascule sur la table de secours (précision réduite).
 
+## Auto-réglage pression (liquide en L4C4)
+
+La pression de circuit peut être inversée pour placer le **front liquide** juste en
+**L4C4 d'E1** (ligne 4, colonne 4 locale E1 = cellule `(E1, col=3, row=3)` sur la
+grille 16 cols ; amont serpentin = `(E1, col=4, row=3)`) :
+
+- L4C4 **100 % liquide** : `h ≤ h_f` (`x ≈ 0`)
+- cellule **amont** sur le serpentin encore diphasique/vapeur : `h > h_f`
+
+Algorithme : résidu `f(P) = h_L4C4(P) − h_f(P)` (monotone décroissant en P) →
+encadrement d’un changement de signe → **Brent** (`scipy.optimize.brentq`), puis
+validation de la bande front (L4C4 liquide ∧ amont non-liquide).
+
+```python
+from simulation import SimulationConfig, tune_pressure_for_saturated_liquid
+
+tune = tune_pressure_for_saturated_liquid(SimulationConfig())
+print(tune.pressure_bar, tune.quality, tune.prev_quality, tune.front_ok, tune.message)
+```
+
+Dans Streamlit (sidebar) : bouton **Auto-régler P (liquide L4C4)** — met à jour le champ
+pression et relance l’affichage avec le P trouvé.
+
 ## Dashboard interactif (Streamlit)
 
 Interface web pour choisir les paramètres (`SimulationConfig`), lancer le solveur et afficher les cartes + le diagramme enthalpique dans le navigateur (sans dépendre uniquement d’une PNG).
 
 ```bash
 chmod +x run_dashboard.sh
-./run_dashboard.sh
+./run_dashboard.sh --server.port 8502
 ```
 
 Équivalents :
