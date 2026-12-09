@@ -2092,27 +2092,27 @@ def refrigerant_th_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.
 # Auto-réglage pression : liquide saturé en L4C4
 # ---------------------------------------------------------------------------
 
-# Grille visible 1-based L4 / C4 → indices 0-based (row=3, col=3).
-# Dual : C4 = 4ᵉ colonne E2 (locale 3) — jonction gap / bas-gauche E1 sur L4.
+# Échangeur 1, grille locale 1-based L4 / C4 → indices 0-based (row=3, col=3).
+# Dual : C4 = 4ᵉ colonne d'E1 (locale 3 sur la grille 16 cols E1).
 L4C4_ROW_0 = 3
 L4C4_COL_0 = 3
 
 
 def l4c4_target_cell(geom: Geometry) -> Cell:
-    """Cellule cible « L4C4 » (ligne 4, colonne 4 de la grille visible).
+    """Cellule cible « L4C4 » d'E1 (ligne 4, colonne 4 locale).
 
-    Dual E2|gap|E1 : E2 locale ``(col=3, row=3)`` — droite de E2 sur L4,
-    entrée serpentin E2 depuis le gap (jonction avec le bas-gauche d'E1).
+    Dual E2|gap|E1 : E1 locale ``(col=3, row=3)`` — 4ᵉ colonne d'E1 sur L4.
+    Amont serpentin = ``(E1, 4, 3)`` (row 3 parcourt E1 de droite à gauche).
     """
     if geom.n_rows <= L4C4_ROW_0:
         raise ValueError(
             f"L4C4 requiert n_rows > {L4C4_ROW_0} (got {geom.n_rows})"
         )
-    if geom.e2_cols <= L4C4_COL_0:
+    if geom.e1_cols <= L4C4_COL_0:
         raise ValueError(
-            f"L4C4 requiert e2_cols > {L4C4_COL_0} (got {geom.e2_cols})"
+            f"L4C4 requiert e1_cols > {L4C4_COL_0} (got {geom.e1_cols})"
         )
-    return (E2, L4C4_COL_0, L4C4_ROW_0)
+    return (E1, L4C4_COL_0, L4C4_ROW_0)
 
 
 def previous_serpentine_cell(geom: Geometry, cell: Cell) -> Cell:

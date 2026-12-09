@@ -121,8 +121,8 @@ pip install -r requirements.txt
 ## Auto-réglage pression (liquide en L4C4)
 
 La pression de circuit peut être inversée pour placer le **front liquide** juste en
-**L4C4** (ligne 4, colonne 4 de la grille visible = cellule E2 locale `(col=3, row=3)`,
-jonction gap / bas-gauche E1) :
+**L4C4 d'E1** (ligne 4, colonne 4 locale E1 = cellule `(E1, col=3, row=3)` sur la
+grille 16 cols ; amont serpentin = `(E1, col=4, row=3)`) :
 
 - L4C4 **100 % liquide** : `h ≤ h_f` (`x ≈ 0`)
 - cellule **amont** sur le serpentin encore diphasique/vapeur : `h > h_f`

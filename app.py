@@ -88,7 +88,7 @@ def build_config_from_sidebar() -> SimulationConfig:
     )
     st.sidebar.caption(
         "Cible auto-P : **L4C4** liquide + cellule amont serpentin **non** liquide "
-        "(E2 locale row=3, col=3 — jonction gap / bas-gauche E1)."
+        "(E1 locale row=3, col=3 — 4ᵉ colonne d'E1)."
     )
 
     st.sidebar.subheader("Air")
@@ -906,13 +906,13 @@ if __name__ == "__main__":
 
         print("SMOKE_OK", describe_outputs(res).splitlines()[0])
         cell_l4c4 = l4c4_target_cell(res.geom)
-        assert cell_l4c4 == (0, 3, 3)  # E2, col=3, row=3
+        assert cell_l4c4 == (E1, 3, 3)  # E1, col=3, row=3 (L4C4 locale E1)
         assert np.isfinite(cell_enthalpy(res, cell_l4c4))
         assert np.isfinite(saturated_liquid_residual(res, cell_l4c4))
         from simulation import previous_serpentine_cell, liquid_front_ok
 
         prev_l4c4 = previous_serpentine_cell(res.geom, cell_l4c4)
-        assert prev_l4c4 == (E1, 0, 3)
+        assert prev_l4c4 == (E1, 4, 3)
         tune_p = tune_pressure_for_saturated_liquid(cfg)
         assert tune_p.converged and tune_p.front_ok
         assert liquid_front_ok(tune_p.result, tune_p.cell, tune_p.prev_cell)
