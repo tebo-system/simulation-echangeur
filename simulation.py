@@ -14,10 +14,11 @@ Pilotage via ``SimulationConfig`` / ``config_from_dict``.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from scipy.optimize import brentq
 from scipy.sparse import lil_matrix
 from scipy.sparse.linalg import spsolve
 
@@ -2085,6 +2086,204 @@ def refrigerant_th_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.
     if not np.all(np.isfinite(h)) or np.allclose(h, 0.0):
         return h / 1000.0, T_ref
     return h / 1000.0, T_th
+
+
+# ---------------------------------------------------------------------------
+# Auto-réglage pression : liquide saturé en L4C4
+# ---------------------------------------------------------------------------
+
+# Grille visible 1-based L4 / C4 → indices 0-based (row=3, col=3).
+# Dual : C4 = 4ᵉ colonne E2 (locale 3) — jonction gap / bas-gauche E1 sur L4.
+L4C4_ROW_0 = 3
+L4C4_COL_0 = 3
+
+
+def l4c4_target_cell(geom: Geometry) -> Cell:
+    """Cellule cible « L4C4 » (ligne 4, colonne 4 de la grille visible).
+
+    Dual E2|gap|E1 : E2 locale ``(col=3, row=3)`` — droite de E2 sur L4,
+    entrée serpentin E2 depuis le gap (jonction avec le bas-gauche d'E1).
+    """
+    if geom.n_rows <= L4C4_ROW_0:
+        raise ValueError(
+            f"L4C4 requiert n_rows > {L4C4_ROW_0} (got {geom.n_rows})"
+        )
+    if geom.e2_cols <= L4C4_COL_0:
+        raise ValueError(
+            f"L4C4 requiert e2_cols > {L4C4_COL_0} (got {geom.e2_cols})"
+        )
+    return (E2, L4C4_COL_0, L4C4_ROW_0)
+
+
+def cell_enthalpy(result: SimulationResult, cell: Cell) -> float:
+    """Enthalpie frigorigène [J/kg] d'une cellule ``(ex, col, row)``."""
+    ex, col, row = cell
+    if ex == E1:
+        return float(result.h_ref_e1[row, col])
+    if ex == E2:
+        return float(result.h_ref_e2[row, col])
+    raise ValueError(f"échangeur inconnu: {ex}")
+
+
+def saturated_liquid_residual(result: SimulationResult, cell: Cell) -> float:
+    """Résidu f = h_cell − h_f(P) [J/kg]. Nul = liquide saturé ; <0 = sous-refroidi."""
+    sat = result.fluid.saturation_enthalpies()
+    if sat is None:
+        raise RuntimeError(
+            "saturation_enthalpies indisponible (backend CoolProp requis pour l'auto-P)"
+        )
+    h_f, _h_g = sat
+    return cell_enthalpy(result, cell) - float(h_f)
+
+
+@dataclass
+class PressureTuneResult:
+    """Résultat de l'inversion P pour liquide saturé en une cellule."""
+
+    pressure_Pa: float
+    result: SimulationResult
+    cell: Cell
+    residual_Jkg: float
+    quality: float
+    n_evals: int
+    bracket_Pa: Tuple[float, float]
+    converged: bool
+    message: str
+
+    @property
+    def pressure_bar(self) -> float:
+        return self.pressure_Pa / 1e5
+
+
+def _config_with_pressure(config: SimulationConfig, pressure_Pa: float) -> SimulationConfig:
+    return replace(
+        config,
+        refrigerant=replace(config.refrigerant, pressure_Pa=float(pressure_Pa)),
+    )
+
+
+def tune_pressure_for_saturated_liquid(
+    config: SimulationConfig | None = None,
+    *,
+    cell: Optional[Cell] = None,
+    p_lo_Pa: Optional[float] = None,
+    p_hi_Pa: Optional[float] = None,
+    xtol_Pa: float = 500.0,
+    max_bracket_expands: int = 12,
+    factor: float = 1.35,
+) -> PressureTuneResult:
+    """Trouve P circuit tel que le frigorigène soit juste liquide saturé en ``cell``.
+
+    Résidu ``f(P) = h_cell(P) − h_f(P)``. Empiriquement monotone décroissant en P
+    (Tsat↑ → plus d'échange / condensation). Encadre un changement de signe puis
+    applique Brent (``scipy.optimize.brentq``).
+
+    Par défaut ``cell = l4c4_target_cell(geom)`` (L4C4).
+    """
+    base = config if config is not None else SimulationConfig()
+    geom = base.resolved_geometry()
+    target = cell if cell is not None else l4c4_target_cell(geom)
+
+    p0 = float(base.refrigerant.pressure_Pa)
+    if p0 <= 0:
+        raise ValueError("pressure_Pa initiale doit être > 0")
+
+    lo = float(p_lo_Pa) if p_lo_Pa is not None else p0 / factor
+    hi = float(p_hi_Pa) if p_hi_Pa is not None else p0 * factor
+    if lo <= 0:
+        lo = max(p0 * 0.2, 1e4)
+    if hi <= lo:
+        hi = lo * factor * factor
+
+    cache: Dict[float, SimulationResult] = {}
+    n_evals = 0
+
+    def evaluate(p: float) -> Tuple[float, SimulationResult]:
+        nonlocal n_evals
+        key = float(p)
+        # tolérance grossière pour réutiliser des évals quasi-identiques
+        for pk, rr in cache.items():
+            if abs(pk - key) <= 0.5:
+                return saturated_liquid_residual(rr, target), rr
+        n_evals += 1
+        rr = solve(_config_with_pressure(base, key))
+        cache[key] = rr
+        return saturated_liquid_residual(rr, target), rr
+
+    f_lo, r_lo = evaluate(lo)
+    f_hi, r_hi = evaluate(hi)
+
+    # Expansion de l'encadrement : f décroît avec P → vouloir f_lo > 0 > f_hi
+    for _ in range(max_bracket_expands):
+        if f_lo > 0.0 and f_hi < 0.0:
+            break
+        if f_lo > 0.0 and f_hi > 0.0:
+            # encore diphasique / vapeur aux deux bornes → monter hi
+            hi = hi * factor
+            f_hi, r_hi = evaluate(hi)
+            continue
+        if f_lo < 0.0 and f_hi < 0.0:
+            # déjà sous-refroidi → baisser lo
+            lo = max(lo / factor, 1e4)
+            if lo >= hi:
+                lo = hi / (factor * factor)
+            f_lo, r_lo = evaluate(lo)
+            continue
+        # signe « inversé » (non monotone local) : élargir des deux côtés
+        lo = max(lo / factor, 1e4)
+        hi = hi * factor
+        f_lo, r_lo = evaluate(lo)
+        f_hi, r_hi = evaluate(hi)
+    else:
+        # pas de changement de signe — renvoyer le meilleur ( |f| mini )
+        candidates = [(abs(f_lo), lo, f_lo, r_lo), (abs(f_hi), hi, f_hi, r_hi)]
+        for p_cached, rr in cache.items():
+            try:
+                fv = saturated_liquid_residual(rr, target)
+            except Exception:
+                continue
+            candidates.append((abs(fv), p_cached, fv, rr))
+        candidates.sort(key=lambda t: t[0])
+        _af, p_best, f_best, r_best = candidates[0]
+        x_best = float(r_best.fluid.quality_from_enthalpy(cell_enthalpy(r_best, target)))
+        return PressureTuneResult(
+            pressure_Pa=float(p_best),
+            result=r_best,
+            cell=target,
+            residual_Jkg=float(f_best),
+            quality=x_best,
+            n_evals=n_evals,
+            bracket_Pa=(float(lo), float(hi)),
+            converged=False,
+            message=(
+                "Pas d'encadrement f(lo)>0>f(hi) : P renvoyée = argmin |h−h_f|. "
+                "Élargir la plage ou vérifier Tin / ṁ / air."
+            ),
+        )
+
+    def f_only(p: float) -> float:
+        fv, _ = evaluate(p)
+        return float(fv)
+
+    p_star = float(
+        brentq(f_only, lo, hi, xtol=float(xtol_Pa), rtol=1e-6, maxiter=80)
+    )
+    f_star, r_star = evaluate(p_star)
+    x_star = float(r_star.fluid.quality_from_enthalpy(cell_enthalpy(r_star, target)))
+    return PressureTuneResult(
+        pressure_Pa=p_star,
+        result=r_star,
+        cell=target,
+        residual_Jkg=float(f_star),
+        quality=x_star,
+        n_evals=n_evals,
+        bracket_Pa=(float(lo), float(hi)),
+        converged=True,
+        message=(
+            f"Brent OK : P={p_star/1e5:.3f} bar, "
+            f"f=h−h_f={f_star:.1f} J/kg, x={x_star:.4f} en L4C4 {target}"
+        ),
+    )
 
 
 def format_map(data: np.ndarray, label: str) -> str:

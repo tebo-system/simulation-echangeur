@@ -118,13 +118,32 @@ pip install -r requirements.txt
 - Si la compilation est nécessaire : installer les outils Xcode (`xcode-select --install`) et éventuellement `brew install cmake`.  
 - Sans CoolProp, la simulation bascule sur la table de secours (précision réduite).
 
+## Auto-réglage pression (liquide en L4C4)
+
+La pression de circuit peut être inversée pour que le frigorigène soit **juste liquide saturé**
+(`h = h_f`, titre `x ≈ 0`) en **L4C4** (ligne 4, colonne 4 de la grille visible =
+cellule E2 locale `(col=3, row=3)`, jonction gap / bas-gauche E1).
+
+Algorithme : résidu `f(P) = h_cell(P) − h_f(P)` (monotone décroissant en P) →
+encadrement d’un changement de signe → **Brent** (`scipy.optimize.brentq`).
+
+```python
+from simulation import SimulationConfig, tune_pressure_for_saturated_liquid
+
+tune = tune_pressure_for_saturated_liquid(SimulationConfig())
+print(tune.pressure_bar, tune.quality, tune.message)
+```
+
+Dans Streamlit (sidebar) : bouton **Auto-régler P (liquide L4C4)** — met à jour le champ
+pression et relance l’affichage avec le P trouvé.
+
 ## Dashboard interactif (Streamlit)
 
 Interface web pour choisir les paramètres (`SimulationConfig`), lancer le solveur et afficher les cartes + le diagramme enthalpique dans le navigateur (sans dépendre uniquement d’une PNG).
 
 ```bash
 chmod +x run_dashboard.sh
-./run_dashboard.sh
+./run_dashboard.sh --server.port 8502
 ```
 
 Équivalents :
