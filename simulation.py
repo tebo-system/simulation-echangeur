@@ -399,7 +399,8 @@ class RefrigerantInput:
 RHO_AIR_DEFAULT = 1.2  # kg/m³
 CP_AIR_DEFAULT = 1005.0  # J/(kg·K)
 V_F1_M3H_DEFAULT = 30.0  # m³/h
-V_F2_M3H_DEFAULT = 150.0  # m³/h
+V_F3_M3H_DEFAULT = 200.0  # m³/h (contrôlé utilisateur ; F2 = F3 − F1)
+V_F2_M3H_DEFAULT = V_F3_M3H_DEFAULT - V_F1_M3H_DEFAULT  # legacy / info
 
 
 def capacity_from_volume_m3h(
@@ -426,12 +427,27 @@ class AirInput:
     T_F2_in: float = 18.0
     V_F1_m3h: float = V_F1_M3H_DEFAULT
     """Débit volumique air F1 [m³/h] (traverse E2)."""
-    V_F2_m3h: float = V_F2_M3H_DEFAULT
-    """Débit volumique air F2 [m³/h] (mélange → F3)."""
+    V_F3_m3h: float = V_F3_M3H_DEFAULT
+    """Débit volumique air F3 [m³/h] (traverse E1) — entrée utilisateur."""
     rho_air: float = RHO_AIR_DEFAULT
     """Masse volumique air [kg/m³] pour C = ρ·V̇·cp."""
     cp_air: float = CP_AIR_DEFAULT
     """Capacité thermique massique air [J/(kg·K)]."""
+
+    def __post_init__(self) -> None:
+        if self.V_F1_m3h < 0:
+            raise ValueError("air.V_F1_m3h >= 0 requis (0 = ventilation coupée)")
+        if self.V_F3_m3h <= 0:
+            raise ValueError("air.V_F3_m3h > 0 requis")
+        if self.V_F3_m3h <= self.V_F1_m3h:
+            raise ValueError("air.V_F3_m3h doit être > air.V_F1_m3h (F2 = F3 − F1 ≥ 0)")
+        if self.rho_air <= 0 or self.cp_air <= 0:
+            raise ValueError("air.rho_air > 0 et air.cp_air > 0 requis")
+
+    @property
+    def V_F2_m3h(self) -> float:
+        """Débit volumique F2 [m³/h] dérivé : F3 − F1."""
+        return float(self.V_F3_m3h) - float(self.V_F1_m3h)
 
     @property
     def C_F1(self) -> float:
@@ -445,16 +461,18 @@ class AirInput:
 
     @property
     def C_F3(self) -> float:
-        return self.C_F1 + self.C_F2
+        """Débit-capacité F3 [W/K] dérivé : ρ · (V̇_F3/3600) · cp."""
+        return capacity_from_volume_m3h(self.V_F3_m3h, self.rho_air, self.cp_air)
 
 
 # ---------------------------------------------------------------------------
 # Géométrie ailettes ondulées → h air + surface développée par cellule
 # ---------------------------------------------------------------------------
 
-# Cellule modèle : 2 cm (axe air) × 4 cm (largeur) ; pas de tube 20 mm
+# Cellule modèle : 2 cm (axe air) × 4 cm (largeur) ; profondeur échangeur 8 cm
 CELL_HEIGHT_M = 0.02  # axe air
 CELL_WIDTH_M = 0.04
+EXCHANGER_DEPTH_M = 0.08  # profondeur 3D (longueur tubes / empilement ailettes)
 TUBE_PITCH_M = 0.02
 FIN_PITCH_M = 0.002
 FIN_THICKNESS_M = 0.0001
@@ -477,6 +495,8 @@ class FinGeometry:
 
     cell_height_m: float = CELL_HEIGHT_M
     cell_width_m: float = CELL_WIDTH_M
+    depth_m: float = EXCHANGER_DEPTH_M
+    """Profondeur échangeur [m] (axe tubes / empilement ailettes) — défaut 8 cm."""
     tube_pitch_m: float = TUBE_PITCH_M
     fin_pitch_m: float = FIN_PITCH_M
     fin_thickness_m: float = FIN_THICKNESS_M
@@ -488,6 +508,8 @@ class FinGeometry:
     def __post_init__(self) -> None:
         if self.cell_height_m <= 0 or self.cell_width_m <= 0:
             raise ValueError("dimensions cellule > 0 requises")
+        if self.depth_m <= 0:
+            raise ValueError("depth_m > 0 requis (profondeur échangeur)")
         if self.fin_pitch_m <= self.fin_thickness_m:
             raise ValueError("fin_pitch doit être > fin_thickness")
         if not (1.05 <= self.corrugation_area_factor <= 1.4):
@@ -497,8 +519,8 @@ class FinGeometry:
 
     @property
     def n_fins(self) -> float:
-        """n_fins ≈ hauteur (axe air) / pas d'ailette."""
-        return self.cell_height_m / self.fin_pitch_m
+        """n_fins ≈ profondeur / pas d'ailette (empilement selon l'axe tubes)."""
+        return self.depth_m / self.fin_pitch_m
 
     @property
     def n_tubes(self) -> float:
@@ -533,29 +555,37 @@ class AirSideHTResult:
 
 def developed_area_per_cell(geom: FinGeometry) -> Tuple[float, float, float]:
     """
-    Surface développée par cellule : ailettes ondulées + base tube.
+    Surface développée par cellule : ailettes ondulées + base tube (3D).
 
-    - n_fins ≈ H_cell / p_f
-    - Aire projetée 2 faces : 2 · (W·S_t − n_tubes·π·D_o²/4) · n_fins
-      (S_t = profondeur d'une rangée = pas de tube)
+    - n_fins ≈ depth / p_f (empilement selon l'axe tubes = profondeur)
+    - Aire projetée 2 faces : 2 · (W·H − n_tubes·π·D_o²/4) · n_fins
+      (face ailette = largeur × hauteur axe air ; profondeur via n_fins)
     - A_fins = A_proj · f_corr (ondulation, f≈1.1–1.3)
-    - A_tube = n_tubes · π · D_o · n_fins · (p_f − t_f)
+    - A_tube = n_tubes · π · D_o · depth · (s / p_f)
     """
     n_f = geom.n_fins
     n_t = geom.n_tubes
     hole = n_t * math.pi * geom.tube_od_m**2 / 4.0
-    A_one_fin_both_sides = 2.0 * max(geom.cell_width_m * geom.tube_pitch_m - hole, 0.0)
+    A_one_fin_both_sides = 2.0 * max(
+        geom.cell_width_m * geom.cell_height_m - hole, 0.0
+    )
     A_fins_proj = n_f * A_one_fin_both_sides
     A_fins = A_fins_proj * geom.corrugation_area_factor
-    A_tube = n_t * math.pi * geom.tube_od_m * n_f * geom.fin_spacing_m
+    A_tube = (
+        n_t
+        * math.pi
+        * geom.tube_od_m
+        * geom.depth_m
+        * (geom.fin_spacing_m / geom.fin_pitch_m)
+    )
     return A_fins + A_tube, A_fins, A_tube
 
 
 def free_flow_area_per_cell(geom: FinGeometry) -> float:
-    """Section de passage min. par cellule (entre tubes × ouverture ailettes)."""
+    """Section de passage min. par cellule (face frontale W×depth × porosité ailettes)."""
     W_eff = max(geom.cell_width_m - geom.n_tubes * geom.tube_od_m, 1e-9)
-    # Porosité le long de l'axe air : s / p_f
-    return W_eff * geom.tube_pitch_m * (geom.fin_spacing_m / geom.fin_pitch_m)
+    # Face frontale air : largeur utile × profondeur ; porosité s/p_f
+    return W_eff * geom.depth_m * (geom.fin_spacing_m / geom.fin_pitch_m)
 
 
 def air_side_ht_from_geometry(
@@ -571,7 +601,8 @@ def air_side_ht_from_geometry(
     (esprit Kays–London wavy) :
         Nu = 0.023 · Re_Dh^0.8 · Pr^0.4 · η_corr
         h  = Nu · k_air / D_h
-    Vitesse : U = V̇ / (n_cols · A_ff_cell), V̇ en m³/s (réf. F1 / face E2).
+    Vitesse : U = V̇ / (n_cols · A_ff_cell), V̇ en m³/s sur la face
+    (F1/E2 ou F3/E1 selon l'appelant). Profondeur 8 cm dans A_ff et area.
     """
     geom = geom or FinGeometry()
     A_tot, A_fins, A_tube = developed_area_per_cell(geom)
@@ -587,7 +618,8 @@ def air_side_ht_from_geometry(
     h = Nu * K_AIR / D_h
     assumptions = (
         f"Cellule {geom.cell_height_m*100:.0f}×{geom.cell_width_m*100:.0f} cm "
-        f"(H air × largeur); S_t={geom.tube_pitch_m*1e3:.0f} mm; "
+        f"(H air × largeur), profondeur={geom.depth_m*100:.0f} cm; "
+        f"S_t={geom.tube_pitch_m*1e3:.0f} mm; "
         f"p_f={geom.fin_pitch_m*1e3:.1f} mm; t_f={geom.fin_thickness_m*1e3:.2f} mm; "
         f"D_o={geom.tube_od_m*1e3:.1f} mm (hyp.); "
         f"ondulation a≈{geom.corrugation_amplitude_m*1e3:.2f} mm, "
@@ -621,7 +653,11 @@ class HeatTransferParams:
     h: float = 0.0
     area: float = 0.0
     derived: Optional[AirSideHTResult] = field(default=None, repr=False)
-    """Résultat géométrique (info) ; None si h saisi manuellement sans dérivation."""
+    """Résultat géométrique face E2 (info) ; None si non dérivé."""
+    derived_e1: Optional[AirSideHTResult] = field(default=None, repr=False)
+    """Résultat géométrique face E1 (V̇_F3, n_cols E1)."""
+    forced_h: bool = False
+    """Si True, impose ``h`` aux deux échangeurs (area reste géométrique 3D)."""
 
     def __post_init__(self) -> None:
         # Défaut = géométrie ondulée si h/area non fournis
@@ -663,10 +699,7 @@ class SimulationConfig:
             self.exchangers = default_exchanger_configs()
         if self.refrigerant.mass_flow <= 0:
             raise ValueError("refrigerant.mass_flow doit être > 0")
-        if self.air.V_F1_m3h <= 0 or self.air.V_F2_m3h < 0:
-            raise ValueError("air.V_F1_m3h > 0 et air.V_F2_m3h >= 0 requis")
-        if self.air.rho_air <= 0 or self.air.cp_air <= 0:
-            raise ValueError("air.rho_air > 0 et air.cp_air > 0 requis")
+        # AirInput valide déjà V_F1 > 0 et V_F3 > V_F1
         if self.refrigerant.pressure_Pa <= 0:
             raise ValueError("refrigerant.pressure_Pa doit être > 0")
         if self.heat_transfer.h <= 0 or self.heat_transfer.area <= 0:
@@ -723,12 +756,20 @@ def config_from_dict(data: dict) -> SimulationConfig:
     V_F1 = _air_volume_from_dict(
         air_d, "V_F1_m3h", "C_F1", V_F1_M3H_DEFAULT, rho, cp
     )
-    V_F2 = _air_volume_from_dict(
-        air_d, "V_F2_m3h", "C_F2", V_F2_M3H_DEFAULT, rho, cp
-    )
+    if "V_F3_m3h" in air_d or "C_F3" in air_d:
+        V_F3 = _air_volume_from_dict(
+            air_d, "V_F3_m3h", "C_F3", V_F3_M3H_DEFAULT, rho, cp
+        )
+    else:
+        # Legacy : F2 saisi → F3 = F1 + F2
+        V_F2_legacy = _air_volume_from_dict(
+            air_d, "V_F2_m3h", "C_F2", V_F2_M3H_DEFAULT, rho, cp
+        )
+        V_F3 = V_F1 + V_F2_legacy
     fin_geom = FinGeometry(
         cell_height_m=float(fin_d.get("cell_height_m", CELL_HEIGHT_M)),
         cell_width_m=float(fin_d.get("cell_width_m", CELL_WIDTH_M)),
+        depth_m=float(fin_d.get("depth_m", EXCHANGER_DEPTH_M)),
         tube_pitch_m=float(fin_d.get("tube_pitch_m", TUBE_PITCH_M)),
         fin_pitch_m=float(fin_d.get("fin_pitch_m", FIN_PITCH_M)),
         fin_thickness_m=float(fin_d.get("fin_thickness_m", FIN_THICKNESS_M)),
@@ -743,14 +784,22 @@ def config_from_dict(data: dict) -> SimulationConfig:
             fin_d.get("corrugation_ht_factor", CORRUGATION_HT_FACTOR)
         ),
     )
-    n_cols_face = 4
+    e2_cols = 4
+    e1_cols = 16
     if exchangers:
         left = next((e for e in exchangers if e.side == "left"), None)
+        right = next((e for e in exchangers if e.side == "right"), None)
         if left is not None:
-            n_cols_face = left.n_cols
+            e2_cols = left.n_cols
+        if right is not None:
+            e1_cols = right.n_cols
     derived = air_side_ht_from_geometry(
-        fin_geom, V_m3h=V_F1, n_cols_face=n_cols_face, rho=rho
+        fin_geom, V_m3h=V_F1, n_cols_face=e2_cols, rho=rho
     )
+    derived_e1 = air_side_ht_from_geometry(
+        fin_geom, V_m3h=V_F3, n_cols_face=e1_cols, rho=rho
+    )
+    forced_h = bool(ht_d.get("forced_h", False))
     h_val = float(ht_d["h"]) if "h" in ht_d else derived.h
     area_val = float(ht_d["area"]) if "area" in ht_d else derived.area
     return SimulationConfig(
@@ -764,11 +813,17 @@ def config_from_dict(data: dict) -> SimulationConfig:
             T_F1_in=float(air_d.get("T_F1_in", -10.0)),
             T_F2_in=float(air_d.get("T_F2_in", 18.0)),
             V_F1_m3h=V_F1,
-            V_F2_m3h=V_F2,
+            V_F3_m3h=V_F3,
             rho_air=rho,
             cp_air=cp,
         ),
-        heat_transfer=HeatTransferParams(h=h_val, area=area_val, derived=derived),
+        heat_transfer=HeatTransferParams(
+            h=h_val,
+            area=area_val,
+            derived=derived,
+            derived_e1=derived_e1,
+            forced_h=forced_h,
+        ),
         geometry=Geometry(gap_cols=int(geom_d.get("gap_cols", 2))),
         fin_geometry=fin_geom,
         exchangers=exchangers,
@@ -1047,29 +1102,81 @@ def _solve_cell_outlet_state(
     return _ntu_fallback(liquid=True)
 
 
+def resolve_exchanger_ha(
+    config: SimulationConfig,
+) -> Tuple[float, float, AirSideHTResult, AirSideHTResult]:
+    """ha [W/K] et dérivés géométriques 3D pour E2 (F1) et E1 (F3).
+
+    Si ``V_F1=0`` (ventilation coupée) → ``ha_e2=0`` (pas d'échange dans E2).
+    Si ``forced_h`` → même h imposé, areas géométriques distinctes par face.
+    """
+    geom = config.resolved_geometry()
+    air = config.air
+    fin = config.fin_geometry
+    ht = config.heat_transfer
+    d2 = air_side_ht_from_geometry(
+        fin, V_m3h=max(air.V_F1_m3h, 0.0), n_cols_face=geom.e2_cols, rho=air.rho_air
+    )
+    d1 = air_side_ht_from_geometry(
+        fin, V_m3h=air.V_F3_m3h, n_cols_face=geom.e1_cols, rho=air.rho_air
+    )
+    if air.V_F1_m3h <= 0.0:
+        ha_e2 = 0.0
+    elif ht.forced_h:
+        ha_e2 = float(ht.h) * float(d2.area)
+    else:
+        ha_e2 = float(d2.h) * float(d2.area)
+    if ht.forced_h:
+        ha_e1 = float(ht.h) * float(d1.area)
+    else:
+        ha_e1 = float(d1.h) * float(d1.area)
+    ht.derived = d2
+    ht.derived_e1 = d1
+    if not ht.forced_h:
+        ht.h = float(d2.h)
+        ht.area = float(d2.area)
+    return ha_e2, ha_e1, d2, d1
+
+
+def _ha_for_cell(ex: int, ha_e2: float, ha_e1: float) -> float:
+    return ha_e2 if ex == E2 else ha_e1
+
+
 def _solve_air_given_T_ref(
     geom: Geometry,
     air: AirInput,
-    ha: float,
+    ha_e2: float,
+    ha_e1: float,
     cells: List[Cell],
     index: Dict[Cell, int],
     T_ref_vec: np.ndarray,
 ) -> np.ndarray:
-    """Résout le champ air (linéaire) à T_ref fixé par cellule."""
+    """Résout le champ air (linéaire) à T_ref fixé par cellule.
+
+    F1=0 : cellules E2 figées à Tin_F1 (pas de débit → pas de bilan C·ΔT).
+    """
     n = len(cells)
     A = lil_matrix((n, n), dtype=float)
     b = np.zeros(n, dtype=float)
-    Ca1 = air.C_F1 / geom.e2_cols
-    Ca3 = air.C_F3 / geom.e1_cols
+    Ca1 = air.C_F1 / geom.e2_cols if geom.e2_cols else 0.0
+    Ca3 = air.C_F3 / geom.e1_cols if geom.e1_cols else 0.0
     bottom = geom.n_rows - 1
-    mix_coeff = (Ca3 * air.C_F1 / air.C_F3) * (1.0 / geom.e2_cols)
-    mix_known = (Ca3 * air.C_F2 / air.C_F3) * air.T_F2_in
+    c_f3 = max(air.C_F3, 1e-30)
+    mix_coeff = (Ca3 * air.C_F1 / c_f3) * (1.0 / max(geom.e2_cols, 1))
+    mix_known = (Ca3 * air.C_F2 / c_f3) * air.T_F2_in
+    f1_cut = air.V_F1_m3h <= 0.0 or Ca1 <= 0.0
 
     for cell in cells:
         ex, col, row = cell
         ia = index[cell]
         tr = float(T_ref_vec[ia])
         if ex == E2:
+            if f1_cut:
+                # Pas de ventilation : T_air E2 = Tin_F1 (informatif) ; ha_e2=0 côté ref
+                A[ia, ia] = 1.0
+                b[ia] = air.T_F1_in
+                continue
+            ha = ha_e2
             A[ia, ia] = Ca1 + ha
             b[ia] = ha * tr
             if row == 0:
@@ -1077,12 +1184,17 @@ def _solve_air_given_T_ref(
             else:
                 A[ia, index[(E2, col, row - 1)]] -= Ca1
         else:
+            ha = ha_e1
             A[ia, ia] = Ca3 + ha
             b[ia] = ha * tr
             if row == bottom:
-                for c2 in range(geom.e2_cols):
-                    A[ia, index[(E2, c2, bottom)]] -= mix_coeff
-                b[ia] += mix_known
+                if f1_cut:
+                    # Mélange = F2 seul
+                    b[ia] += Ca3 * air.T_F2_in
+                else:
+                    for c2 in range(geom.e2_cols):
+                        A[ia, index[(E2, c2, bottom)]] -= mix_coeff
+                    b[ia] += mix_known
             else:
                 A[ia, index[(E1, col, row + 1)]] -= Ca3
 
@@ -1096,7 +1208,6 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     config = config or SimulationConfig()
     geom = config.resolved_geometry()
     air = config.air
-    ht = config.heat_transfer
     ref = config.refrigerant
     fluid = make_fluid_state(ref.fluid, ref.pressure_Pa, ref.T_in)
     C_ref = ref.mass_flow * fluid.cp
@@ -1108,10 +1219,14 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     A = lil_matrix((2 * n, 2 * n), dtype=float)
     b = np.zeros(2 * n, dtype=float)
 
-    ha = ht.h * ht.area
-    Ca1 = air.C_F1 / geom.e2_cols
-    Ca3 = air.C_F3 / geom.e1_cols
+    ha_e2, ha_e1, _d2, _d1 = resolve_exchanger_ha(config)
+    Ca1 = air.C_F1 / geom.e2_cols if geom.e2_cols else 0.0
+    Ca3 = air.C_F3 / geom.e1_cols if geom.e1_cols else 0.0
     bottom = geom.n_rows - 1
+    f1_cut = air.V_F1_m3h <= 0.0 or Ca1 <= 0.0
+    c_f3 = max(air.C_F3, 1e-30)
+    mix_coeff = (Ca3 * air.C_F1 / c_f3) * (1.0 / max(geom.e2_cols, 1))
+    mix_known = (Ca3 * air.C_F2 / c_f3) * air.T_F2_in
 
     def ka(cell: Cell) -> int:
         return index[cell]
@@ -1123,30 +1238,36 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     if set(path) != set(cells):
         raise RuntimeError("Serpentin incohérent avec la géométrie")
 
-    mix_coeff = (Ca3 * air.C_F1 / air.C_F3) * (1.0 / geom.e2_cols)
-    mix_known = (Ca3 * air.C_F2 / air.C_F3) * air.T_F2_in
-
     # Amorçage : système linéaire cp-only (air + frigorigène)
     for cell in cells:
         ex, col, row = cell
         ia, ir = ka(cell), kr(cell)
+        ha = _ha_for_cell(ex, ha_e2, ha_e1)
         if ex == E2:
-            A[ia, ia] = Ca1 + ha
-            A[ia, ir] = -ha
-            if row == 0:
-                b[ia] = Ca1 * air.T_F1_in
+            if f1_cut:
+                A[ia, ia] = 1.0
+                b[ia] = air.T_F1_in
             else:
-                A[ia, ka((E2, col, row - 1))] -= Ca1
+                A[ia, ia] = Ca1 + ha
+                A[ia, ir] = -ha
+                if row == 0:
+                    b[ia] = Ca1 * air.T_F1_in
+                else:
+                    A[ia, ka((E2, col, row - 1))] -= Ca1
         else:
             A[ia, ia] = Ca3 + ha
             A[ia, ir] = -ha
             if row == bottom:
-                for c2 in range(geom.e2_cols):
-                    A[ia, ka((E2, c2, bottom))] -= mix_coeff
-                b[ia] = mix_known
+                if f1_cut:
+                    b[ia] = Ca3 * air.T_F2_in
+                else:
+                    for c2 in range(geom.e2_cols):
+                        A[ia, ka((E2, c2, bottom))] -= mix_coeff
+                    b[ia] = mix_known
             else:
                 A[ia, ka((E1, col, row + 1))] -= Ca3
 
+        # Frigorigène : si F1=0 sur E2 → ha=0 ⇒ T_ref_out = T_ref_in (adiabatique)
         A[ir, ir] = C_ref + ha
         A[ir, ia] = -ha
         up = ref_up[cell]
@@ -1163,9 +1284,6 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     T_ref_vec = np.asarray(x[n:], dtype=float)
 
     # --- Correction enthalpie / titre : T = T(h,P) avec palier Tsat ---
-    # Le solveur cp-only force T≠Tsat dans le dôme. On itère :
-    #   (1) marche serpentin h,T = bilan cellule + T(h,P)
-    #   (2) re-résolution air à T_ref fixé
     h_in = float(fluid.enthalpy(ref.T_in))
     h_cell = np.full(n, h_in, dtype=float)
     max_iter = 40
@@ -1175,14 +1293,24 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
         h_prev = h_in
         for cell in path:
             k = index[cell]
-            h_out, T_out = _solve_cell_outlet_state(
-                fluid, h_prev, float(T_air_vec[k]), ha, ref.mass_flow
-            )
-            h_cell[k] = h_out
-            T_ref_vec[k] = T_out
-            h_prev = h_out
+            ha = _ha_for_cell(cell[0], ha_e2, ha_e1)
+            if ha <= 0.0:
+                # Adiabatique (E2 si F1=0) : h et T inchangés
+                h_cell[k] = h_prev
+                T_ref_vec[k] = float(fluid.temperature_from_enthalpy(h_prev))
+            else:
+                h_out, T_out = _solve_cell_outlet_state(
+                    fluid, h_prev, float(T_air_vec[k]), ha, ref.mass_flow
+                )
+                h_cell[k] = h_out
+                T_ref_vec[k] = T_out
+                h_prev = h_out
+                continue
+            h_prev = h_cell[k]
 
-        T_air_vec = _solve_air_given_T_ref(geom, air, ha, cells, index, T_ref_vec)
+        T_air_vec = _solve_air_given_T_ref(
+            geom, air, ha_e2, ha_e1, cells, index, T_ref_vec
+        )
         err = float(np.max(np.abs(T_ref_vec - T_ref_prev)))
         if err < tol:
             break
@@ -1211,16 +1339,20 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
             T_ref_e2[row, col] = tr
             h_ref_e2[row, col] = hk
 
-    T_F1_out = float(np.mean(T_air_e2[bottom, :]))
-    T_F3_in = (air.C_F1 * T_F1_out + air.C_F2 * air.T_F2_in) / air.C_F3
+    if f1_cut:
+        T_F1_out = float(air.T_F1_in)
+        T_F3_in = float(air.T_F2_in)
+    else:
+        T_F1_out = float(np.mean(T_air_e2[bottom, :]))
+        T_F3_in = (air.C_F1 * T_F1_out + air.C_F2 * air.T_F2_in) / c_f3
     T_F3_out = float(np.mean(T_air_e1[0, :]))
     T_ref_out = float(T_ref_vec[index[path[-1]]])
 
-    # P échangée : Σ ha·(T_ref−T_air) avec T_ref thermo (Tsat en diphasique).
     Q_cp_W = ref.mass_flow * fluid.cp * (ref.T_in - T_ref_out)
     Q_cells = 0.0
     for cell in path:
         k = index[cell]
+        ha = _ha_for_cell(cell[0], ha_e2, ha_e1)
         Q_cells += ha * (float(T_ref_vec[k]) - float(T_air_vec[k]))
     Q_ref_W = float(Q_cells)
     Q_method = "energy_balance_h_quality"
@@ -1257,7 +1389,7 @@ solve_exchanger_chain = solve
 
 
 def temperatures_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.ndarray]:
-    """Températures air / frigorigène, une valeur par cellule le long du serpentin."""
+    """Températures air / frigorigène, une valeur par cellule (= Tout) le long du serpentin."""
     n = len(result.path)
     T_air = np.empty(n, dtype=float)
     T_ref = np.empty(n, dtype=float)
@@ -1270,6 +1402,85 @@ def temperatures_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.nd
             T_air[i] = result.T_air_e2[row, col]
             T_ref[i] = result.T_ref_e2[row, col]
     return T_air, T_ref
+
+
+def cell_endpoint_temperatures(
+    result: SimulationResult,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Tin et Tout air / frigorigène pour chaque cellule du serpentin.
+
+    Convention solveur lumped : ``T_air`` / ``T_ref`` cellule = **Tout**.
+    Tin air : amont flux air (E2↓ ou E1↑ / mélange F3).
+    Tin ref : sortie cellule amont serpentin (ou Tin circuit).
+    """
+    path = result.path
+    n = len(path)
+    air = result.config.air
+    bottom = result.geom.n_rows - 1
+    T_air_in = np.empty(n, dtype=float)
+    T_air_out = np.empty(n, dtype=float)
+    T_ref_in = np.empty(n, dtype=float)
+    T_ref_out = np.empty(n, dtype=float)
+
+    def _T_air(ex: int, col: int, row: int) -> float:
+        if ex == E1:
+            return float(result.T_air_e1[row, col])
+        return float(result.T_air_e2[row, col])
+
+    def _T_ref(ex: int, col: int, row: int) -> float:
+        if ex == E1:
+            return float(result.T_ref_e1[row, col])
+        return float(result.T_ref_e2[row, col])
+
+    T_ref_up = float(result.config.refrigerant.T_in)
+    for i, cell in enumerate(path):
+        ex, col, row = cell
+        T_air_out[i] = _T_air(ex, col, row)
+        T_ref_out[i] = _T_ref(ex, col, row)
+        T_ref_in[i] = T_ref_up
+        T_ref_up = T_ref_out[i]
+
+        if ex == E2:
+            if air.V_F1_m3h <= 0.0:
+                T_air_in[i] = float(air.T_F1_in)
+            elif row == 0:
+                T_air_in[i] = float(air.T_F1_in)
+            else:
+                T_air_in[i] = _T_air(E2, col, row - 1)
+        else:
+            if row == bottom:
+                T_air_in[i] = float(result.outputs.T_F3_in)
+            else:
+                T_air_in[i] = _T_air(E1, col, row + 1)
+
+    return T_air_in, T_air_out, T_ref_in, T_ref_out
+
+
+def temperatures_within_cells_along_path(
+    result: SimulationResult,
+    n_sub: int = 10,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Profils Tin→Tout par cellule (~``n_sub`` segments) le long du serpentin.
+
+    Pour chaque cellule i : ``n_sub + 1`` points de ``i`` à ``i+1`` (linéaire
+    Tin→Tout), air et frigorigène. Affiche explicitement Tin et Tout (pas
+    seulement ΔT). Coin partagé avec la cellule suivante.
+    """
+    n_sub = max(int(n_sub), 1)
+    T_air_in, T_air_out, T_ref_in, T_ref_out = cell_endpoint_temperatures(result)
+    n = len(result.path)
+    # Points : n cellules × n_sub + 1 (dernier Tout)
+    n_pts = n * n_sub + 1
+    x = np.empty(n_pts, dtype=float)
+    T_air = np.empty(n_pts, dtype=float)
+    T_ref = np.empty(n_pts, dtype=float)
+    frac = np.linspace(0.0, 1.0, n_sub + 1)
+    for i in range(n):
+        sl = slice(i * n_sub, i * n_sub + n_sub + 1)
+        x[sl] = i + frac
+        T_air[sl] = T_air_in[i] + (T_air_out[i] - T_air_in[i]) * frac
+        T_ref[sl] = T_ref_in[i] + (T_ref_out[i] - T_ref_in[i]) * frac
+    return x, T_air, T_ref
 
 
 def enthalpies_along_path(result: SimulationResult) -> np.ndarray:
@@ -1501,17 +1712,26 @@ def describe_outputs(result: SimulationResult) -> str:
         f"P={r.pressure_Pa/1e5:.2f} bar, cp≈{f.cp:.0f} J/(kg·K)",
         f"ṁ_ref={r.mass_flow} kg/s, T_in_ref={r.T_in:.2f} °C",
         f"Air V̇_F1={air.V_F1_m3h:.1f} m³/h → C_F1={air.C_F1:.2f} W/K ; "
-        f"V̇_F2={air.V_F2_m3h:.1f} m³/h → C_F2={air.C_F2:.2f} W/K "
+        f"V̇_F3={air.V_F3_m3h:.1f} m³/h → C_F3={air.C_F3:.2f} W/K ; "
+        f"V̇_F2=F3−F1={air.V_F2_m3h:.1f} m³/h → C_F2={air.C_F2:.2f} W/K "
         f"(ρ={air.rho_air:.2f} kg/m³, cp={air.cp_air:.0f} J/(kg·K))",
-        f"HT air : h={ht.h:.1f} W/(m²·K), area={ht.area:.4f} m²/cellule",
+        f"Profondeur échangeur : {result.config.fin_geometry.depth_m*100:.0f} cm",
+        f"HT air (réf. E2) : h={ht.h:.1f} W/(m²·K), area={ht.area:.4f} m²/cellule"
+        + (" [h forcé]" if ht.forced_h else ""),
     ]
     if ht.derived is not None:
         d = ht.derived
         lines.append(
-            f"  dérivé géom. : A_fins={d.A_fins:.4f} m², A_tube={d.A_tube:.4f} m², "
+            f"  E2 dérivé : A_fins={d.A_fins:.4f} m², A_tube={d.A_tube:.4f} m², "
             f"n_fins≈{d.n_fins:.1f}, Re≈{d.Re:.0f}, Nu≈{d.Nu:.2f}, U≈{d.U_max:.2f} m/s"
         )
         lines.append(f"  {d.assumptions}")
+    if ht.derived_e1 is not None:
+        d1 = ht.derived_e1
+        lines.append(
+            f"  E1 dérivé : h={d1.h:.1f} W/(m²·K), area={d1.area:.4f} m², "
+            f"Re≈{d1.Re:.0f}, U≈{d1.U_max:.2f} m/s (V̇_F3)"
+        )
     lines.extend(
         [
             f"Tout_F1 (bas E2)  : {o.T_F1_out:.2f} °C",

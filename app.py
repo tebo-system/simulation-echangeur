@@ -16,7 +16,10 @@ import streamlit as st
 
 from simulation import (
     CP_AIR_DEFAULT,
+    EXCHANGER_DEPTH_M,
     RHO_AIR_DEFAULT,
+    V_F1_M3H_DEFAULT,
+    V_F3_M3H_DEFAULT,
     AirInput,
     E1,
     FinGeometry,
@@ -28,6 +31,7 @@ from simulation import (
     air_boundary_field,
     air_side_ht_from_geometry,
     capacity_from_volume_m3h,
+    cell_endpoint_temperatures,
     describe_outputs,
     e1_refrigerant_boundary_field,
     e2_refrigerant_boundary_field,
@@ -36,6 +40,7 @@ from simulation import (
     refrigerant_th_along_path,
     solve,
     temperatures_along_path,
+    temperatures_within_cells_along_path,
 )
 
 
@@ -81,47 +86,52 @@ def build_config_from_sidebar() -> SimulationConfig:
         format="%.2f",
     )
     st.sidebar.caption(
-        "Débits volumiques air [m³/h]. En interne : "
-        "C [W/K] = ρ · (V̇/3600) · cp_air avec ρ≈1,2 kg/m³, cp≈1005 J/(kg·K). "
-        "F1 traverse E2 ; F2 se mélange ; F3 = F1+F2 traverse E1."
+        "Débits volumiques [m³/h] : **F1** et **F3** contrôlés ; "
+        "**F2 = F3 − F1** (dérivé). "
+        "C [W/K] = ρ · (V̇/3600) · cp_air (ρ≈1,2 kg/m³, cp≈1005 J/(kg·K)). "
+        "F1=0 coupe la ventilation E2 (pas d'échange E2)."
     )
     V_F1_m3h = st.sidebar.number_input(
-        "V̇_F1 [m³/h] — débit volumique air F1 (E2)",
-        value=30.0,
-        min_value=1e-6,
+        "V̇_F1 [m³/h] — air F1 (E2)",
+        value=float(V_F1_M3H_DEFAULT),
+        min_value=0.0,
         step=1.0,
         format="%.1f",
         help=(
-            "Débit volumique du flux d'air F1 [m³/h]. "
-            "Converti en débit-capacité C_F1 = ρ · (V̇_F1/3600) · cp_air [W/K] "
-            "pour le bilan énergétique cellulaire d'E2 (F1 haut→bas)."
+            "Débit F1 [m³/h] à travers E2 (haut→bas). "
+            "0 = ventilation coupée : pas d'échange dans E2 "
+            "(T_ref traverse E2 sans variation)."
         ),
     )
-    V_F2_m3h = st.sidebar.number_input(
-        "V̇_F2 [m³/h] — débit volumique air F2 (mélange)",
-        value=150.0,
+    V_F3_m3h = st.sidebar.number_input(
+        "V̇_F3 [m³/h] — air F3 (E1)",
+        value=float(V_F3_M3H_DEFAULT),
         min_value=0.0,
         step=5.0,
         format="%.1f",
         help=(
-            "Débit volumique du flux d'air F2 [m³/h]. "
-            "C_F2 = ρ · (V̇_F2/3600) · cp_air ; F2 se mélange à la sortie F1 "
-            "pour former F3 (C_F3 = C_F1 + C_F2) qui alimente E1 (bas→haut)."
+            "Débit F3 [m³/h] à travers E1 (bas→haut). "
+            "Doit être > F1. F2 = F3 − F1 se mélange à la sortie F1."
         ),
     )
-    # C_F dérivés (info uniquement — pas des réglages)
+    if float(V_F3_m3h) <= float(V_F1_m3h):
+        st.sidebar.error("V̇_F3 doit être **strictement supérieur** à V̇_F1 (F2 = F3 − F1).")
+        V_F3_m3h = float(V_F1_m3h) + 1.0
+    V_F2_m3h = float(V_F3_m3h) - float(V_F1_m3h)
     C_F1_info = capacity_from_volume_m3h(float(V_F1_m3h), RHO_AIR_DEFAULT, CP_AIR_DEFAULT)
     C_F2_info = capacity_from_volume_m3h(float(V_F2_m3h), RHO_AIR_DEFAULT, CP_AIR_DEFAULT)
+    C_F3_info = capacity_from_volume_m3h(float(V_F3_m3h), RHO_AIR_DEFAULT, CP_AIR_DEFAULT)
     st.sidebar.caption(
-        f"C_F dérivés (internes) : C_F1 ≈ {C_F1_info:.2f} W/K · "
-        f"C_F2 ≈ {C_F2_info:.2f} W/K · C_F3 ≈ {C_F1_info + C_F2_info:.2f} W/K"
+        f"F2 dérivé = {V_F2_m3h:.1f} m³/h · "
+        f"C_F1 ≈ {C_F1_info:.2f} · C_F2 ≈ {C_F2_info:.2f} · C_F3 ≈ {C_F3_info:.2f} W/K"
     )
 
     st.sidebar.subheader("Géométrie ailettes (tôles ondulées)")
     st.sidebar.caption(
-        "Cellule **2 cm** (axe air) × **4 cm** (largeur). "
-        "h air dérivé de la surface développée + convection compacte "
-        "(Dittus–Boelter × facteur ondulation, esprit Kays–London)."
+        "Cellule **2 cm** (axe air) × **4 cm** (largeur), "
+        f"profondeur **{EXCHANGER_DEPTH_M*100:.0f} cm**. "
+        "h air dérivé (surface 3D + convection compacte) ; "
+        "ha distinct E2(F1) / E1(F3)."
     )
     fin_pitch_mm = st.sidebar.number_input(
         "Pas d'ailettes [mm]",
@@ -167,32 +177,37 @@ def build_config_from_sidebar() -> SimulationConfig:
         tube_pitch_m=float(tube_pitch_mm) * 1e-3,
         tube_od_m=float(tube_od_mm) * 1e-3,
         corrugation_area_factor=float(corr_area),
+        depth_m=EXCHANGER_DEPTH_M,
     )
-    # Face E2 = 4 colonnes (défaut géométrie modèle)
     derived_ht = air_side_ht_from_geometry(
         fin_geom,
-        V_m3h=float(V_F1_m3h),
+        V_m3h=max(float(V_F1_m3h), 0.0),
         n_cols_face=4,
     )
+    derived_e1 = air_side_ht_from_geometry(
+        fin_geom,
+        V_m3h=float(V_F3_m3h),
+        n_cols_face=16,
+    )
     st.sidebar.caption(
-        f"n_fins≈{derived_ht.n_fins:.1f} · A_fins={derived_ht.A_fins*1e4:.1f} cm² · "
-        f"A_tube={derived_ht.A_tube*1e4:.1f} cm² · A_tot={derived_ht.area*1e4:.1f} cm²/cell\n\n"
-        f"h dérivé ≈ **{derived_ht.h:.1f}** W/(m²·K) "
-        f"(Re≈{derived_ht.Re:.0f}, Nu≈{derived_ht.Nu:.2f}, U≈{derived_ht.U_max:.2f} m/s)"
+        f"n_fins≈{derived_ht.n_fins:.1f} · A≈{derived_ht.area*1e4:.1f} cm²/cell "
+        f"(profondeur {EXCHANGER_DEPTH_M*100:.0f} cm)\n\n"
+        f"E2 h≈**{derived_ht.h:.1f}** (U≈{derived_ht.U_max:.2f} m/s) · "
+        f"E1 h≈**{derived_e1.h:.1f}** (U≈{derived_e1.U_max:.2f} m/s, V̇_F3)"
     )
 
     override_h = st.sidebar.checkbox("Forcer h manuellement", value=False)
     if override_h:
         h = st.sidebar.number_input(
-            "h air forcé [W/(m²·K)]",
-            value=float(derived_ht.h),
+            "h air forcé [W/(m²·K)] (E2 et E1)",
+            value=float(max(derived_ht.h, 1.0)),
             min_value=1e-6,
             step=5.0,
             format="%.1f",
         )
     else:
-        h = derived_ht.h
-    area = derived_ht.area  # toujours géométrie (pas un réglage libre)
+        h = derived_ht.h if float(V_F1_m3h) > 0 else derived_e1.h
+    area = derived_ht.area  # géométrie 3D (pas un réglage libre)
 
     return SimulationConfig(
         refrigerant=RefrigerantInput(
@@ -205,12 +220,14 @@ def build_config_from_sidebar() -> SimulationConfig:
             T_F1_in=float(T_F1_in),
             T_F2_in=float(T_F2_in),
             V_F1_m3h=float(V_F1_m3h),
-            V_F2_m3h=float(V_F2_m3h),
+            V_F3_m3h=float(V_F3_m3h),
         ),
         heat_transfer=HeatTransferParams(
             h=float(h),
             area=float(area),
             derived=derived_ht,
+            derived_e1=derived_e1,
+            forced_h=bool(override_h),
         ),
         fin_geometry=fin_geom,
     )
@@ -407,18 +424,24 @@ def make_temperature_maps_plotly(result: SimulationResult):
 
 
 def make_results_figure(result: SimulationResult) -> plt.Figure:
-    """Courbe T air/ref commune + diagramme T–h (air = bornes de blocs)."""
+    """Courbe T air/ref (Tin→Tout / cellule) + diagramme T–h."""
     o = result.outputs
     fluid = result.fluid
     path = result.path
     n_cells = len(path)
+    n_sub = 10
+    x_prof, T_air_prof, T_ref_prof = temperatures_within_cells_along_path(
+        result, n_sub=n_sub
+    )
+    T_air_in, T_air_out, T_ref_in, T_ref_out = cell_endpoint_temperatures(result)
     cell_idx = np.arange(n_cells)
-    T_air_path, T_ref_path = temperatures_along_path(result)
 
     e2_start = next((i for i, cell in enumerate(path) if cell[0] != E1), None)
 
     h_ref_path, T_ref_th = refrigerant_th_along_path(result)
-    y_lo, y_hi = _shared_temperature_ylim(T_air_path, T_ref_path, T_ref_th)
+    y_lo, y_hi = _shared_temperature_ylim(
+        T_air_prof, T_ref_prof, T_ref_th, T_air_in, T_air_out, T_ref_in, T_ref_out
+    )
     T_air_ends, air_labels = air_block_endpoint_path(result)
     air_steps = np.arange(len(T_air_ends))
 
@@ -437,27 +460,62 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         gridspec_kw={"width_ratios": [1.2, 1.0]},
     )
 
+    # Profils Tin→Tout (~10 pts/cellule) + marqueurs Tin/Tout
     ax_T.plot(
-        cell_idx,
-        T_air_path,
-        "o-",
+        x_prof,
+        T_air_prof,
+        "-",
         color="#264653",
-        ms=3.5,
-        lw=1.4,
-        label="T air",
+        lw=1.5,
+        label="T air (Tin→Tout)",
+    )
+    ax_T.plot(
+        x_prof,
+        T_ref_prof,
+        "-",
+        color="#e76f51",
+        lw=1.5,
+        label="T frigorigène (Tin→Tout)",
     )
     ax_T.plot(
         cell_idx,
-        T_ref_path,
-        "o-",
+        T_air_in,
+        "o",
+        color="#264653",
+        ms=4.0,
+        mfc="white",
+        mew=1.2,
+        label="Air Tin",
+    )
+    ax_T.plot(
+        cell_idx + 1.0,
+        T_air_out,
+        "s",
+        color="#264653",
+        ms=3.5,
+        label="Air Tout",
+    )
+    ax_T.plot(
+        cell_idx,
+        T_ref_in,
+        "o",
+        color="#e76f51",
+        ms=4.0,
+        mfc="white",
+        mew=1.2,
+        label="Ref Tin",
+    )
+    ax_T.plot(
+        cell_idx + 1.0,
+        T_ref_out,
+        "s",
         color="#e76f51",
         ms=3.5,
-        lw=1.4,
-        label="T frigorigène",
+        label="Ref Tout",
     )
     if e2_start is not None:
         ax_T.axvline(
-            e2_start - 0.5,
+            e2_start,
             color="k",
             lw=1.0,
             ls="--",
@@ -465,11 +523,11 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
             label="E1 → E2",
         )
     ax_T.set_ylim(y_lo, y_hi)
-    ax_T.set_xlabel("Indice cellule le long du serpentin (entrée → sortie)")
+    ax_T.set_xlabel("Indice cellule le long du serpentin (Tin → Tout / cellule)")
     ax_T.set_ylabel("Température [°C]")
-    ax_T.set_title("T air & frigorigène (°C) — même indice cellule (ΔT)")
+    ax_T.set_title("T air & frigorigène — Tin et Tout par cellule (~10 pts)")
     ax_T.grid(True, alpha=0.3)
-    ax_T.legend(loc="best", fontsize=8)
+    ax_T.legend(loc="best", fontsize=7)
 
     ax_h.plot(
         h_iso,
@@ -514,7 +572,7 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     ax_h_air.set_xticklabels(air_labels, fontsize=7, rotation=30, ha="left")
     ax_h_air.set_xlabel("Parcours air (frontières Tin/inter/Tout) — pas une enthalpie")
 
-    th_ylo, th_yhi = _shared_temperature_ylim(T_ref_th, T_ref_path, T_air_ends)
+    th_ylo, th_yhi = _shared_temperature_ylim(T_ref_th, T_ref_prof, T_air_ends)
     ax_h.set_ylim(th_ylo, th_yhi)
 
     ax_h.set_xlabel("Enthalpie frigorigène h [kJ/kg]")
@@ -665,7 +723,7 @@ if __name__ == "__main__":
 
         cfg_lo = SimulationConfig(
             refrigerant=RefrigerantInput(mass_flow=0.003),
-            air=AirInput(T_F1_in=-10.0, T_F2_in=18.0),
+            air=AirInput(T_F1_in=-10.0, T_F2_in=18.0, V_F1_m3h=30.0, V_F3_m3h=200.0),
         )
         res_lo = run_solve(cfg_lo)
         T_air_p, T_ref_p = temperatures_along_path(res_lo)
@@ -673,8 +731,35 @@ if __name__ == "__main__":
         assert np.all(T_ref_p >= T_air_p - 1e-4), "T_ref < T_air at 3 g/s"
         assert float(np.max(np.abs(T_ref_p - T_th_p))) < 0.05, "T vs T–h mismatch"
         assert float(np.max(np.diff(T_ref_p))) < 0.05, "unexpected T_ref rise"
+        x_w, Ta_w, Tr_w = temperatures_within_cells_along_path(res_lo, n_sub=10)
+        assert len(x_w) == len(res_lo.path) * 10 + 1
+        Tai, Tao, Tri, Tro = cell_endpoint_temperatures(res_lo)
+        assert np.allclose(Tai[0], Ta_w[0]) and np.allclose(Tao[-1], Ta_w[-1])
         fig2 = make_results_figure(res_lo)
         plt.close(fig2)
+
+        # F1=5, F3=200 : ΔT F3 significatif (profondeur 8 cm + ha E1)
+        cfg_f3 = SimulationConfig(
+            air=AirInput(V_F1_m3h=5.0, V_F3_m3h=200.0),
+        )
+        res_f3 = run_solve(cfg_f3)
+        dT_f3 = res_f3.outputs.T_F3_out - res_f3.outputs.T_F3_in
+        assert dT_f3 > 5.0, f"expected meaningful F3 ΔT, got {dT_f3}"
+        assert abs(res_f3.config.air.V_F2_m3h - 195.0) < 1e-9
+
+        # F1=0 : pas d'échange E2 → T_ref constant sur E2
+        cfg0 = SimulationConfig(air=AirInput(V_F1_m3h=0.0, V_F3_m3h=200.0))
+        res0 = run_solve(cfg0)
+        assert abs(res0.config.air.V_F2_m3h - 200.0) < 1e-9
+        assert abs(res0.outputs.T_F3_in - res0.config.air.T_F2_in) < 1e-6
+        T_ref_e2 = res0.T_ref_e2
+        assert float(np.max(T_ref_e2) - np.min(T_ref_e2)) < 1e-3, "E2 T_ref not adiabatic"
+        # Première cellule E2 = dernière E1 (continuité) puis plat
+        e2_cells = [c for c in res0.path if c[0] != E1]
+        assert len(e2_cells) >= 2
+        t_e2 = [float(res0.T_ref_e2[r, c]) for (_, c, r) in e2_cells]
+        assert float(np.max(t_e2) - np.min(t_e2)) < 1e-3
+
         print("SMOKE_OK", describe_outputs(res).splitlines()[0])
         print(
             "SMOKE_3GS_OK",
@@ -687,6 +772,11 @@ if __name__ == "__main__":
             f"n_air_ends={len(T_ends)}",
             f"E2_out0={T_ends[1]:.2f}",
             f"ref_E1_L1={ends['E1'][0][1]:.1f}->{ends['E1'][0][2]:.1f}",
+        )
+        print(
+            "SMOKE_F3_OK",
+            f"dT_F3={dT_f3:.2f}",
+            f"F1=0_E2_span={np.max(t_e2)-np.min(t_e2):.2e}",
         )
     else:
         main()
