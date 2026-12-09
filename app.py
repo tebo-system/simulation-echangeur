@@ -50,9 +50,9 @@ def build_config_from_sidebar() -> SimulationConfig:
     )
     mass_flow = st.sidebar.number_input(
         "Débit massique [kg/s]",
-        value=0.03,
+        value=0.003,
         min_value=1e-6,
-        step=0.005,
+        step=0.001,
         format="%.4f",
     )
     pressure_bar = st.sidebar.number_input(

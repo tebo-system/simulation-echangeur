@@ -46,7 +46,7 @@ def build_default_config():
         refrigerant=RefrigerantInput(
             fluid="R290",
             T_in=80.0,
-            mass_flow=0.03,
+            mass_flow=0.003,
             pressure_Pa=1_800_000.0,
         ),
         air=AirInput(T_F1_in=-10.0, T_F2_in=18.0, V_F1_m3h=30.0, V_F2_m3h=150.0),
