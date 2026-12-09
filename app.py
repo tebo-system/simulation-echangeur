@@ -71,19 +71,33 @@ def build_config_from_sidebar() -> SimulationConfig:
         step=0.5,
         format="%.2f",
     )
+    st.sidebar.caption(
+        "**C_F1 / C_F2** = débits-capacités air [W/K] = ṁ_air·cp_air. "
+        "C_F1 traverse E2 (F1) ; C_F2 se mélange ensuite ; C_F3 = C_F1+C_F2 traverse E1."
+    )
     C_F1 = st.sidebar.number_input(
-        "C_F1 = ṁ·cp [W/K]",
+        "C_F1 [W/K] — débit-capacité air F1 (E2)",
         value=25.0,
         min_value=1e-6,
         step=1.0,
         format="%.2f",
+        help=(
+            "Débit-capacité du flux d'air F1 : C_F1 = ṁ_F1 · cp_air [W/K]. "
+            "Utilisé dans le bilan énergétique cellulaire d'E2 (F1 haut→bas). "
+            "Ce n'est pas un débit massique seul, ni un coefficient de transfert h."
+        ),
     )
     C_F2 = st.sidebar.number_input(
-        "C_F2 = ṁ·cp [W/K]",
+        "C_F2 [W/K] — débit-capacité air F2 (mélange)",
         value=15.0,
         min_value=0.0,
         step=1.0,
         format="%.2f",
+        help=(
+            "Débit-capacité du flux d'air F2 : C_F2 = ṁ_F2 · cp_air [W/K]. "
+            "F2 se mélange à la sortie de F1 (bas E2) pour former F3 ; "
+            "C_F3 = C_F1 + C_F2 alimente E1 (bas→haut)."
+        ),
     )
 
     st.sidebar.subheader("Transfert thermique")
@@ -289,19 +303,23 @@ def render_metrics(result: SimulationResult) -> None:
 
     p1, p2, p3 = st.columns(3)
     p1.metric(
-        "Puissance échangée",
+        "P = ṁ·Δh (frigorigène)",
         f"{o.Q_ref_W:.1f} W",
-        help="ṁ·cp·(Tin−Tout) — cohérent avec le solveur à cp constant. >0 si le frigorigène se refroidit.",
+        help=(
+            "Puissance échangée côté frigorigène : P = ṁ·(h_in − h_out) "
+            "avec h(T) à pression de circuit (CoolProp / fallback). "
+            ">0 si le frigorigène se refroidit."
+        ),
     )
     p2.metric(
         "Puissance côté air",
         f"{o.Q_air_W:.1f} W",
-        help="C_F1·ΔT_F1 + C_F3·ΔT_F3 ; doit ≈ Q échangé. >0 si l'air se réchauffe.",
+        help="C_F1·ΔT_F1 + C_F3·ΔT_F3 ; >0 si l'air se réchauffe.",
     )
     p3.metric(
-        "ṁ·Δh (CoolProp)",
-        f"{o.Q_enthalpy_W:.1f} W",
-        help="ṁ·(h_in−h_out) à P circuit — informatif ; peut différer du modèle cp constant.",
+        "ṁ·cp·ΔT (solveur)",
+        f"{o.Q_cp_W:.1f} W",
+        help="Équivalent du modèle linéaire à cp constant ; peut différer de ṁ·Δh réel.",
     )
 
 

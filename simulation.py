@@ -355,13 +355,13 @@ class SimulationOutputs:
     T_ref_out: float
     T_F3_in: float
     Q_ref_W: float = 0.0
-    """Puissance échangée [W] cohérente avec le solveur : ṁ·cp·(T_in − T_out). >0 si le fluide se refroidit."""
+    """Puissance échangée frigorigène [W] : P = ṁ·(h_in − h_out) à P circuit. >0 si le fluide se refroidit."""
     Q_air_W: float = 0.0
     """Puissance côté air [W] : C_F1·(T_F1_out−T_F1_in) + C_F3·(T_F3_out−T_F3_in). >0 si l'air se réchauffe."""
-    Q_enthalpy_W: float = 0.0
-    """ṁ·(h_in − h_out) via CoolProp/fallback à P circuit (info ; peut différer du modèle cp constant)."""
-    Q_method: str = "cp_dT"
-    """Méthode affichée pour Q_ref : \"cp_dT\" (solveur) ; Q_enthalpy_W reste disponible."""
+    Q_cp_W: float = 0.0
+    """Équivalent solveur à cp constant : ṁ·cp·(T_in − T_out) [W] (cohérent avec le modèle linéaire)."""
+    Q_method: str = "enthalpy"
+    """Méthode pour Q_ref_W : \"enthalpy\" (ṁ·Δh) ; repli \"cp_dT\" si |Δh| trop faible."""
 
 
 @dataclass
@@ -490,12 +490,17 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     T_F3_out = float(np.mean(T_air_e1[0, :]))
     T_ref_out = float(T_ref_vec[index[path[-1]]])
 
-    # Puissance : le solveur est à cp constant → Q_ref = ṁ·cp·ΔT (cohérent avec Q_air).
-    # ṁ·Δh CoolProp est reporté à titre informatif (écart possible hors régime idéal).
-    Q_ref_W = ref.mass_flow * fluid.cp * (ref.T_in - T_ref_out)
+    # P = ṁ·Δh (enthalpies à P circuit) ; ṁ·cp·ΔT reste l'équivalent du solveur linéaire.
     h_in = float(fluid.enthalpy(ref.T_in))
     h_out = float(fluid.enthalpy(T_ref_out))
-    Q_enthalpy_W = ref.mass_flow * (h_in - h_out)
+    delta_h = h_in - h_out
+    Q_cp_W = ref.mass_flow * fluid.cp * (ref.T_in - T_ref_out)
+    if abs(delta_h) > 1.0:  # J/kg
+        Q_ref_W = ref.mass_flow * delta_h
+        Q_method = "enthalpy"
+    else:
+        Q_ref_W = Q_cp_W
+        Q_method = "cp_dT"
     Q_air_W = air.C_F1 * (T_F1_out - air.T_F1_in) + air.C_F3 * (T_F3_out - T_F3_in)
 
     return SimulationResult(
@@ -513,8 +518,8 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
             T_F3_in=T_F3_in,
             Q_ref_W=float(Q_ref_W),
             Q_air_W=float(Q_air_W),
-            Q_enthalpy_W=float(Q_enthalpy_W),
-            Q_method="cp_dT",
+            Q_cp_W=float(Q_cp_W),
+            Q_method=Q_method,
         ),
         T_air_e1=T_air_e1,
         T_ref_e1=T_ref_e1,
@@ -587,10 +592,10 @@ def describe_outputs(result: SimulationResult) -> str:
         f"T_mix → F3 (bas E1): {o.T_F3_in:.2f} °C (C_F3={result.mix.C_F3:.2f} W/K)\n"
         f"Tout_F3 (haut E1) : {o.T_F3_out:.2f} °C\n"
         f"Tout_ref          : {o.T_ref_out:.2f} °C\n"
-        f"Q_échangé (ṁ·cp·ΔT, solveur) : {o.Q_ref_W:.1f} W  [{o.Q_method}] "
+        f"P = ṁ·Δh (frigorigène) : {o.Q_ref_W:.1f} W  [{o.Q_method}] "
         f"(>0 = frigorigène se refroidit)\n"
-        f"Q_air (C·ΔT)                 : {o.Q_air_W:.1f} W  "
+        f"Q_air (C·ΔT)               : {o.Q_air_W:.1f} W  "
         f"(>0 = air se réchauffe)\n"
-        f"Q_enthalpie (ṁ·Δh CoolProp)  : {o.Q_enthalpy_W:.1f} W  "
-        f"(info ; peut différer du cp constant)"
+        f"Q_cp (ṁ·cp·ΔT, solveur)    : {o.Q_cp_W:.1f} W  "
+        f"(équivalent modèle linéaire)"
     )
