@@ -1,0 +1,137 @@
+# Simulation Échangeur
+
+Simulation **2D** de deux échangeurs à tubes ailettés côte à côte (régime permanent), avec circuit frigorigène en serpentin et flux d’air F1 / F2 / F3.
+
+Dépôt public : [https://github.com/tebo-system/simulation-echangeur](https://github.com/tebo-system/simulation-echangeur)
+
+## Disposition
+
+```
+        colonnes →
+lignes  [ E2 4×4 ]  [ gap ]  [ E1 4×16 ]
+  ↓
+```
+
+- **E2** (gauche) : 4 lignes × 4 colonnes  
+- **E1** (droite) : 4 lignes × 16 colonnes  
+- **Gap** entre les deux (pas de solide ; visible sur les cartes)
+
+### Frigorigène (serpentin)
+
+1. Entrée en **haut à gauche de E1** (ligne 1) ; parcours L→R.  
+2. Demi-tour à droite → ligne 2 ; R→L jusqu’au gap.  
+3. Lignes 3 puis 4 (aller-retour) jusqu’au gap.  
+4. Circuit inverse dans **E2** : entrée en ligne 4 depuis le gap ; demi-tours à gauche ; **sortie en ligne 1 dans le gap**.
+
+### Air
+
+- **F1** : haut → bas à travers E2.  
+- **F2** : arrive par le bas, se mélange à F1 sortant de E2.  
+- **F3** = F1+F2 (débits-capacités) : bas → haut à travers E1, sortie en haut.  
+  Température d’entrée F3 = mélange énergétique (bilan ṁ·cp) de la sortie F1 et de F2.
+
+### Modèle cellulaire
+
+Chaque cellule couple air et frigorigène par convection `h` et surface `area`. Le système linéaire global (SciPy) donne les cartes 2D `T_air` et `T_ref`.
+
+## Entrées / sorties configurables
+
+Via `SimulationConfig` (ou `config_from_dict`) — **sans modifier le solveur** :
+
+| Entrée | Champ |
+|--------|--------|
+| Fluide (liste) | `refrigerant.fluid` — défaut **R290** (propane) ; aussi R134a, R32, R410A, R1234yf, R600a… |
+| Pression circuit | `refrigerant.pressure_Pa` |
+| Tin frigorigène | `refrigerant.T_in` |
+| Débit massique ref. | `refrigerant.mass_flow` |
+| Tin F1 | `air.T_F1_in` |
+| Tin F2 | `air.T_F2_in` |
+
+| Sortie | Champ |
+|--------|--------|
+| Tout F3 (haut E1) | `result.outputs.T_F3_out` |
+| Tout F1 (bas E2) | `result.outputs.T_F1_out` |
+| Tout frigorigène | `result.outputs.T_ref_out` |
+
+Propriétés fluide : **CoolProp** si installé ; sinon table `cp` de secours (documentée dans les logs `backend=fallback`).
+
+## Installation (macOS — MacBook Pro)
+
+Placer le dépôt sous le dossier `software` existant (à côté de `Bob`, `passif`, etc.) :
+
+```bash
+# Se placer d'abord dans votre dossier software, par exemple :
+#   cd ~/chemin/vers/software
+mkdir -p thermique
+cd thermique
+git clone https://github.com/tebo-system/simulation-echangeur.git
+cd simulation-echangeur
+```
+
+Chemin attendu : `software/thermique/simulation-echangeur`.
+
+### Environnement Python (venv)
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+### Conda (alternative)
+
+```bash
+conda create -n simulation-echangeur python=3.12
+conda activate simulation-echangeur
+pip install -r requirements.txt
+```
+
+### CoolProp sur macOS
+
+- En général, `pip install CoolProp` suffit (roues précompilées).  
+- Si la compilation est nécessaire : installer les outils Xcode (`xcode-select --install`) et éventuellement `brew install cmake`.  
+- Sans CoolProp, la simulation bascule sur la table de secours (précision réduite).
+
+## Lancer (affichage GUI sur Mac)
+
+```bash
+chmod +x run.sh
+./run.sh
+```
+
+Équivalents :
+
+```bash
+make run
+# ou
+python example.py
+```
+
+Cela ouvre les **cartes de température** (air + frigorigène, gap visible) et le **diagramme enthalpique** isobare du fluide (plage opératoire mise en évidence). Une PNG est aussi écrite dans `figures/`.
+
+Mode sans fenêtre (CI / SSH) :
+
+```bash
+SIM_HEADLESS=1 ./run.sh
+# ou
+make run-headless
+```
+
+## Dépendances
+
+Voir `requirements.txt` : `numpy`, `scipy`, `matplotlib`, `CoolProp`.
+
+## API rapide
+
+```python
+from simulation import SimulationConfig, RefrigerantInput, AirInput, solve, list_fluids
+
+print(list_fluids())
+cfg = SimulationConfig(
+    refrigerant=RefrigerantInput(fluid="R290", T_in=5.0, mass_flow=0.03, pressure_Pa=5e5),
+    air=AirInput(T_F1_in=35.0, T_F2_in=28.0),
+)
+result = solve(cfg)
+print(result.outputs)
+```

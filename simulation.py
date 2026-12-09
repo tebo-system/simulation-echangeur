@@ -1,0 +1,526 @@
+"""
+Simulation 2D de deux échangeurs à tubes ailettés côte à côte (régime permanent).
+
+Disposition : E2 (gauche 4×4) | gap | E1 (droite 4×16)
+
+Frigorigène : serpentin explicite, fluide choisi dans une liste (défaut R290),
+pression de circuit configurable, propriétés via CoolProp (table de secours sinon).
+
+Air : F1 haut→bas dans E2 ; mélange avec F2 ; F3 bas→haut dans E1.
+
+Pilotage via ``SimulationConfig`` / ``config_from_dict``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+from scipy.sparse import lil_matrix
+from scipy.sparse.linalg import spsolve
+
+E2 = 0
+E1 = 1
+Cell = Tuple[int, int, int]  # (exchanger_id, col_local, row)
+
+
+# ---------------------------------------------------------------------------
+# Fluides frigorigènes
+# ---------------------------------------------------------------------------
+
+# Clé utilisateur → nom CoolProp
+FLUID_CHOICES: Dict[str, str] = {
+    "R290": "Propane",
+    "propane": "Propane",
+    "R134a": "R134a",
+    "R32": "R32",
+    "R410A": "R410A",
+    "R1234yf": "R1234yf",
+    "R600a": "Isobutane",
+}
+
+DEFAULT_FLUID = "R290"
+
+# Tables de secours : cp approx [J/(kg·K)] et h = cp*(T-T_ref) à P~typique
+_FALLBACK_CP: Dict[str, float] = {
+    "Propane": 1700.0,
+    "R134a": 1400.0,
+    "R32": 1800.0,
+    "R410A": 1600.0,
+    "R1234yf": 1300.0,
+    "Isobutane": 1650.0,
+}
+
+
+def _coolprop_available() -> bool:
+    try:
+        import CoolProp  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def resolve_fluid_name(spec: str) -> str:
+    key = spec.strip()
+    if key in FLUID_CHOICES:
+        return FLUID_CHOICES[key]
+    # accepter directement un nom CoolProp
+    upper = key.upper()
+    for k, v in FLUID_CHOICES.items():
+        if k.upper() == upper or v.upper() == upper:
+            return v
+    raise KeyError(
+        f"Fluide inconnu '{spec}'. Choisir parmi : {', '.join(sorted(set(FLUID_CHOICES)))}"
+    )
+
+
+@dataclass
+class FluidState:
+    """Propriétés du fluide à la pression de circuit."""
+
+    label: str
+    coolprop_name: str
+    pressure_Pa: float
+    backend: str  # "CoolProp" | "fallback"
+    cp: float  # J/(kg·K) effectif autour de T_ref
+
+    def enthalpy(self, T_C: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
+        """Enthalpie massique h(T) [J/kg] à pression de circuit."""
+        T = np.asarray(T_C, dtype=float)
+        if self.backend == "CoolProp":
+            from CoolProp.CoolProp import PropsSI
+
+            def one(t: float) -> float:
+                return float(PropsSI("H", "T", t + 273.15, "P", self.pressure_Pa, self.coolprop_name))
+
+            if T.ndim == 0:
+                return one(float(T))
+            return np.vectorize(one)(T)
+        # fallback linéaire
+        href = 200_000.0
+        out = href + self.cp * T
+        return float(out) if out.ndim == 0 else out
+
+    def saturation_temperatures(self) -> Optional[Tuple[float, float]]:
+        """(T_sat liquide, T_sat vapeur) [°C] à P circuit, si diphasique possible."""
+        if self.backend != "CoolProp":
+            return None
+        try:
+            from CoolProp.CoolProp import PropsSI
+
+            t_l = PropsSI("T", "P", self.pressure_Pa, "Q", 0, self.coolprop_name) - 273.15
+            t_v = PropsSI("T", "P", self.pressure_Pa, "Q", 1, self.coolprop_name) - 273.15
+            return float(t_l), float(t_v)
+        except Exception:
+            return None
+
+    def isobar_enthalpy_curve(
+        self, T_min_C: float, T_max_C: float, n: int = 200
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Courbe h(T) isobare pour le diagramme enthalpique."""
+        T = np.linspace(T_min_C, T_max_C, n)
+        h = np.asarray(self.enthalpy(T), dtype=float)
+        return T, h / 1000.0  # kJ/kg pour l'affichage
+
+
+def make_fluid_state(
+    fluid: str = DEFAULT_FLUID,
+    pressure_Pa: float = 500_000.0,
+    T_ref_C: float = 5.0,
+) -> FluidState:
+    """Construit l'état fluide (CoolProp prioritaire, sinon table)."""
+    name = resolve_fluid_name(fluid)
+    label = fluid.strip() if fluid.strip() in FLUID_CHOICES else name
+
+    if _coolprop_available():
+        from CoolProp.CoolProp import PropsSI
+
+        try:
+            cp = float(PropsSI("Cpmass", "T", T_ref_C + 273.15, "P", pressure_Pa, name))
+            return FluidState(
+                label=label,
+                coolprop_name=name,
+                pressure_Pa=pressure_Pa,
+                backend="CoolProp",
+                cp=cp,
+            )
+        except Exception:
+            pass
+
+    cp = _FALLBACK_CP.get(name, 1500.0)
+    return FluidState(
+        label=label,
+        coolprop_name=name,
+        pressure_Pa=pressure_Pa,
+        backend="fallback",
+        cp=cp,
+    )
+
+
+def list_fluids() -> List[str]:
+    """Liste des identifiants fluides proposés à l'utilisateur."""
+    return sorted({k for k in FLUID_CHOICES if k.startswith("R") or k == "propane"})
+
+
+# ---------------------------------------------------------------------------
+# Géométrie & serpentin
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Geometry:
+    n_rows: int = 4
+    e2_cols: int = 4
+    e1_cols: int = 16
+    gap_cols: int = 2
+
+    @property
+    def total_plot_cols(self) -> int:
+        return self.e2_cols + self.gap_cols + self.e1_cols
+
+    def to_global(self, cell: Cell) -> Tuple[int, int]:
+        ex, col, row = cell
+        if ex == E2:
+            return col, row
+        if ex == E1:
+            return self.e2_cols + self.gap_cols + col, row
+        raise ValueError(f"échangeur inconnu: {ex}")
+
+
+def build_refrigerant_serpentine(geom: Geometry) -> List[Cell]:
+    """Serpentin : entrée haut-gauche E1 → … → sortie E2 ligne 1 (gap)."""
+    if geom.n_rows != 4:
+        raise ValueError("Le serpentin documenté est défini pour exactement 4 lignes")
+    path: List[Cell] = []
+    for c in range(geom.e1_cols):
+        path.append((E1, c, 0))
+    for c in range(geom.e1_cols - 1, -1, -1):
+        path.append((E1, c, 1))
+    for c in range(geom.e1_cols):
+        path.append((E1, c, 2))
+    for c in range(geom.e1_cols - 1, -1, -1):
+        path.append((E1, c, 3))
+    for c in range(geom.e2_cols - 1, -1, -1):
+        path.append((E2, c, 3))
+    for c in range(geom.e2_cols):
+        path.append((E2, c, 2))
+    for c in range(geom.e2_cols - 1, -1, -1):
+        path.append((E2, c, 1))
+    for c in range(geom.e2_cols):
+        path.append((E2, c, 0))
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RefrigerantInput:
+    fluid: str = DEFAULT_FLUID
+    T_in: float = 5.0
+    """Température d'entrée [°C]."""
+    mass_flow: float = 0.03
+    """Débit massique [kg/s]."""
+    pressure_Pa: float = 500_000.0
+    """Pression du circuit frigorigène [Pa] (uniforme)."""
+
+
+@dataclass
+class AirInput:
+    T_F1_in: float = 35.0
+    T_F2_in: float = 28.0
+    C_F1: float = 25.0
+    """Débit-capacité F1 = ṁ·cp [W/K]."""
+    C_F2: float = 15.0
+    cp_air: float = 1005.0
+
+    @property
+    def C_F3(self) -> float:
+        return self.C_F1 + self.C_F2
+
+
+@dataclass
+class HeatTransferParams:
+    h: float = 80.0
+    area: float = 0.02
+
+
+@dataclass
+class ExchangerConfig:
+    n_rows: int
+    n_cols: int
+    side: str
+
+
+def default_exchanger_configs() -> List[ExchangerConfig]:
+    return [
+        ExchangerConfig(n_rows=4, n_cols=4, side="left"),
+        ExchangerConfig(n_rows=4, n_cols=16, side="right"),
+    ]
+
+
+@dataclass
+class SimulationConfig:
+    refrigerant: RefrigerantInput = field(default_factory=RefrigerantInput)
+    air: AirInput = field(default_factory=AirInput)
+    heat_transfer: HeatTransferParams = field(default_factory=HeatTransferParams)
+    geometry: Geometry = field(default_factory=Geometry)
+    exchangers: List[ExchangerConfig] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.exchangers:
+            self.exchangers = default_exchanger_configs()
+        if self.refrigerant.mass_flow <= 0:
+            raise ValueError("refrigerant.mass_flow doit être > 0")
+        if self.air.C_F1 <= 0 or self.air.C_F2 < 0:
+            raise ValueError("air.C_F1 > 0 et air.C_F2 >= 0 requis")
+        if self.refrigerant.pressure_Pa <= 0:
+            raise ValueError("refrigerant.pressure_Pa doit être > 0")
+
+    def resolved_geometry(self) -> Geometry:
+        left = next(c for c in self.exchangers if c.side == "left")
+        right = next(c for c in self.exchangers if c.side == "right")
+        if left.n_rows != right.n_rows:
+            raise ValueError("n_rows identiques requis")
+        return Geometry(
+            n_rows=left.n_rows,
+            e2_cols=left.n_cols,
+            e1_cols=right.n_cols,
+            gap_cols=self.geometry.gap_cols,
+        )
+
+
+def config_from_dict(data: dict) -> SimulationConfig:
+    ref_d = data.get("refrigerant", {})
+    air_d = data.get("air", {})
+    ht_d = data.get("heat_transfer", {})
+    geom_d = data.get("geometry", {})
+    ex_d = data.get("exchangers")
+    exchangers = []
+    if ex_d:
+        for item in ex_d:
+            exchangers.append(
+                ExchangerConfig(
+                    n_rows=int(item["n_rows"]),
+                    n_cols=int(item["n_cols"]),
+                    side=str(item["side"]),
+                )
+            )
+    return SimulationConfig(
+        refrigerant=RefrigerantInput(
+            fluid=str(ref_d.get("fluid", DEFAULT_FLUID)),
+            T_in=float(ref_d.get("T_in", 5.0)),
+            mass_flow=float(ref_d.get("mass_flow", 0.03)),
+            pressure_Pa=float(ref_d.get("pressure_Pa", 500_000.0)),
+        ),
+        air=AirInput(
+            T_F1_in=float(air_d.get("T_F1_in", 35.0)),
+            T_F2_in=float(air_d.get("T_F2_in", 28.0)),
+            C_F1=float(air_d.get("C_F1", 25.0)),
+            C_F2=float(air_d.get("C_F2", 15.0)),
+            cp_air=float(air_d.get("cp_air", 1005.0)),
+        ),
+        heat_transfer=HeatTransferParams(
+            h=float(ht_d.get("h", 80.0)),
+            area=float(ht_d.get("area", 0.02)),
+        ),
+        geometry=Geometry(gap_cols=int(geom_d.get("gap_cols", 2))),
+        exchangers=exchangers,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Résultats
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MixResult:
+    C_F1: float
+    C_F2: float
+    C_F3: float
+    T_F1_out: float
+    T_F2: float
+    T_F3_in: float
+
+
+@dataclass
+class SimulationOutputs:
+    T_F3_out: float
+    T_F1_out: float
+    T_ref_out: float
+    T_F3_in: float
+
+
+@dataclass
+class SimulationResult:
+    T_air: np.ndarray
+    T_ref: np.ndarray
+    geom: Geometry
+    path: List[Cell]
+    config: SimulationConfig
+    fluid: FluidState
+    mix: MixResult
+    outputs: SimulationOutputs
+    T_air_e1: np.ndarray
+    T_ref_e1: np.ndarray
+    T_air_e2: np.ndarray
+    T_ref_e2: np.ndarray
+
+    @property
+    def T_mean(self) -> np.ndarray:
+        return 0.5 * (self.T_air + self.T_ref)
+
+
+# ---------------------------------------------------------------------------
+# Solveur
+# ---------------------------------------------------------------------------
+
+
+def _active_cells(geom: Geometry) -> List[Cell]:
+    cells: List[Cell] = []
+    for r in range(geom.n_rows):
+        for c in range(geom.e2_cols):
+            cells.append((E2, c, r))
+        for c in range(geom.e1_cols):
+            cells.append((E1, c, r))
+    return cells
+
+
+def solve(config: SimulationConfig | None = None) -> SimulationResult:
+    config = config or SimulationConfig()
+    geom = config.resolved_geometry()
+    air = config.air
+    ht = config.heat_transfer
+    ref = config.refrigerant
+    fluid = make_fluid_state(ref.fluid, ref.pressure_Pa, ref.T_in)
+    C_ref = ref.mass_flow * fluid.cp
+
+    path = build_refrigerant_serpentine(geom)
+    cells = _active_cells(geom)
+    index = {cell: k for k, cell in enumerate(cells)}
+    n = len(cells)
+    A = lil_matrix((2 * n, 2 * n), dtype=float)
+    b = np.zeros(2 * n, dtype=float)
+
+    ha = ht.h * ht.area
+    Ca1 = air.C_F1 / geom.e2_cols
+    Ca3 = air.C_F3 / geom.e1_cols
+    bottom = geom.n_rows - 1
+
+    def ka(cell: Cell) -> int:
+        return index[cell]
+
+    def kr(cell: Cell) -> int:
+        return n + index[cell]
+
+    ref_up = {cell: (path[i - 1] if i else None) for i, cell in enumerate(path)}
+    if set(path) != set(cells):
+        raise RuntimeError("Serpentin incohérent avec la géométrie")
+
+    mix_coeff = (Ca3 * air.C_F1 / air.C_F3) * (1.0 / geom.e2_cols)
+    mix_known = (Ca3 * air.C_F2 / air.C_F3) * air.T_F2_in
+
+    for cell in cells:
+        ex, col, row = cell
+        ia, ir = ka(cell), kr(cell)
+        if ex == E2:
+            A[ia, ia] = Ca1 + ha
+            A[ia, ir] = -ha
+            if row == 0:
+                b[ia] = Ca1 * air.T_F1_in
+            else:
+                A[ia, ka((E2, col, row - 1))] -= Ca1
+        else:
+            A[ia, ia] = Ca3 + ha
+            A[ia, ir] = -ha
+            if row == bottom:
+                for c2 in range(geom.e2_cols):
+                    A[ia, ka((E2, c2, bottom))] -= mix_coeff
+                b[ia] = mix_known
+            else:
+                A[ia, ka((E1, col, row + 1))] -= Ca3
+
+        A[ir, ir] = C_ref + ha
+        A[ir, ia] = -ha
+        up = ref_up[cell]
+        if up is None:
+            b[ir] = C_ref * ref.T_in
+        else:
+            A[ir, kr(up)] -= C_ref
+
+    x = spsolve(A.tocsr(), b)
+    if not np.all(np.isfinite(x)):
+        raise RuntimeError("Résolution non finie")
+
+    T_air_vec, T_ref_vec = x[:n], x[n:]
+    T_air_plot = np.full((geom.n_rows, geom.total_plot_cols), np.nan)
+    T_ref_plot = np.full_like(T_air_plot, np.nan)
+    T_air_e1 = np.zeros((geom.n_rows, geom.e1_cols))
+    T_ref_e1 = np.zeros_like(T_air_e1)
+    T_air_e2 = np.zeros((geom.n_rows, geom.e2_cols))
+    T_ref_e2 = np.zeros_like(T_air_e2)
+
+    for cell, ta, tr in zip(cells, T_air_vec, T_ref_vec):
+        gcol, grow = geom.to_global(cell)
+        T_air_plot[grow, gcol] = ta
+        T_ref_plot[grow, gcol] = tr
+        ex, col, row = cell
+        if ex == E1:
+            T_air_e1[row, col] = ta
+            T_ref_e1[row, col] = tr
+        else:
+            T_air_e2[row, col] = ta
+            T_ref_e2[row, col] = tr
+
+    T_F1_out = float(np.mean(T_air_e2[bottom, :]))
+    T_F3_in = (air.C_F1 * T_F1_out + air.C_F2 * air.T_F2_in) / air.C_F3
+    T_F3_out = float(np.mean(T_air_e1[0, :]))
+    T_ref_out = float(T_ref_vec[index[path[-1]]])
+
+    return SimulationResult(
+        T_air=T_air_plot,
+        T_ref=T_ref_plot,
+        geom=geom,
+        path=path,
+        config=config,
+        fluid=fluid,
+        mix=MixResult(air.C_F1, air.C_F2, air.C_F3, T_F1_out, air.T_F2_in, T_F3_in),
+        outputs=SimulationOutputs(T_F3_out, T_F1_out, T_ref_out, T_F3_in),
+        T_air_e1=T_air_e1,
+        T_ref_e1=T_ref_e1,
+        T_air_e2=T_air_e2,
+        T_ref_e2=T_ref_e2,
+    )
+
+
+solve_exchanger_chain = solve
+
+
+def format_map(data: np.ndarray, label: str) -> str:
+    n_rows, n_cols = data.shape
+    lines = [f"{label} [{n_rows}×{n_cols}] :"]
+    for j in range(n_rows):
+        parts = [
+            "   ·   " if np.isnan(data[j, i]) else f"{data[j, i]:7.2f}"
+            for i in range(n_cols)
+        ]
+        lines.append(f"  L{j + 1}: " + " ".join(parts))
+    return "\n".join(lines)
+
+
+def describe_outputs(result: SimulationResult) -> str:
+    o, f, r = result.outputs, result.fluid, result.config.refrigerant
+    return (
+        f"Fluide : {f.label} ({f.coolprop_name}), backend={f.backend}, "
+        f"P={r.pressure_Pa/1e5:.2f} bar, cp≈{f.cp:.0f} J/(kg·K)\n"
+        f"ṁ_ref={r.mass_flow} kg/s, T_in_ref={r.T_in:.2f} °C\n"
+        f"Tout_F1 (bas E2)  : {o.T_F1_out:.2f} °C\n"
+        f"T_mix → F3 (bas E1): {o.T_F3_in:.2f} °C (C_F3={result.mix.C_F3:.2f} W/K)\n"
+        f"Tout_F3 (haut E1) : {o.T_F3_out:.2f} °C\n"
+        f"Tout_ref          : {o.T_ref_out:.2f} °C"
+    )
