@@ -1286,19 +1286,74 @@ def enthalpies_along_path(result: SimulationResult) -> np.ndarray:
 
 
 def air_row_mean_path(result: SimulationResult) -> Tuple[np.ndarray, List[str]]:
-    """Évolution air : 4 moyennes de ligne E2 (F1↓) puis 4 E1 (F3↑) — 8 points."""
+    """Évolution air : moyennes de ligne (legacy). Préférer ``air_block_endpoint_path``."""
     geom = result.geom
     labels: List[str] = []
     temps: List[float] = []
-    # E2 : F1 haut → bas
     for row in range(geom.n_rows):
         temps.append(float(np.mean(result.T_air_e2[row, :])))
         labels.append(f"E2-L{row + 1}")
-    # E1 : F3 bas → haut
     for row in range(geom.n_rows - 1, -1, -1):
         temps.append(float(np.mean(result.T_air_e1[row, :])))
         labels.append(f"E1-L{row + 1}")
     return np.asarray(temps, dtype=float), labels
+
+
+def air_block_endpoint_path(result: SimulationResult) -> Tuple[np.ndarray, List[str]]:
+    """Températures air aux extrémités de blocs (n_rows+1 par échangeur).
+
+    Le solveur lumped prend ``T_air`` cellule = sortie du bloc. Donc pour 4 lignes
+    on a 5 bornes : Tin → T_out L1 → … → T_out L4.
+
+    Ordre : E2 F1↓ (Tin F1, sorties L1…L4) puis E1 F3↑ (Tin F3, sorties L4…L1).
+    """
+    geom = result.geom
+    n = geom.n_rows
+    labels: List[str] = []
+    temps: List[float] = []
+
+    # E2 : F1 haut → bas ; T_air_e2[row] = sortie de la ligne row
+    temps.append(float(result.config.air.T_F1_in))
+    labels.append("E2-in")
+    for row in range(n):
+        temps.append(float(np.mean(result.T_air_e2[row, :])))
+        labels.append(f"E2-L{row + 1}out")
+
+    # E1 : F3 bas → haut ; T_air_e1[row] = sortie (vers le haut) de la ligne row
+    temps.append(float(result.outputs.T_F3_in))
+    labels.append("E1-in")
+    for row in range(n - 1, -1, -1):
+        temps.append(float(np.mean(result.T_air_e1[row, :])))
+        labels.append(f"E1-L{row + 1}out")
+
+    return np.asarray(temps, dtype=float), labels
+
+
+def refrigerant_row_endpoints(
+    result: SimulationResult,
+) -> Dict[str, List[Tuple[int, float, float]]]:
+    """T frigorigène entrée/sortie de chaque ligne (bloc) par échangeur.
+
+    Retourne ``{"E1": [(row, T_in, T_out), …], "E2": [...]}`` dans l'ordre
+    des lignes 0…n_rows-1. Sens du serpentin pris depuis ``result.path``.
+    """
+    geom = result.geom
+    path = result.path
+
+    def _T(ex: int, col: int, row: int) -> float:
+        if ex == E1:
+            return float(result.T_ref_e1[row, col])
+        return float(result.T_ref_e2[row, col])
+
+    out: Dict[str, List[Tuple[int, float, float]]] = {"E1": [], "E2": []}
+    for ex, key in ((E1, "E1"), (E2, "E2")):
+        for row in range(geom.n_rows):
+            cols_in_order = [c for (e, c, r) in path if e == ex and r == row]
+            if not cols_in_order:
+                continue
+            c_in, c_out = cols_in_order[0], cols_in_order[-1]
+            out[key].append((row, _T(ex, c_in, row), _T(ex, c_out, row)))
+    return out
 
 
 def refrigerant_th_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.ndarray]:
