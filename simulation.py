@@ -87,14 +87,75 @@ class FluidState:
     backend: str  # "CoolProp" | "fallback"
     cp: float  # J/(kg·K) effectif autour de T_ref
 
-    def enthalpy(self, T_C: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
-        """Enthalpie massique h(T) [J/kg] à pression de circuit."""
-        T = np.asarray(T_C, dtype=float)
+    def saturation_enthalpies(self) -> Optional[Tuple[float, float]]:
+        """(h_f, h_g) [J/kg] à P circuit, si diphasique possible."""
+        if self.backend != "CoolProp":
+            return None
+        try:
+            from CoolProp.CoolProp import PropsSI
+
+            h_f = float(PropsSI("H", "P", self.pressure_Pa, "Q", 0, self.coolprop_name))
+            h_g = float(PropsSI("H", "P", self.pressure_Pa, "Q", 1, self.coolprop_name))
+            return h_f, h_g
+        except Exception:
+            return None
+
+    def enthalpy_from_quality(self, Q: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
+        """Enthalpie massique h(Q) [J/kg] à P circuit (état saturé / diphasique)."""
+        q = np.asarray(Q, dtype=float)
         if self.backend == "CoolProp":
             from CoolProp.CoolProp import PropsSI
 
+            def one(qi: float) -> float:
+                qi = float(np.clip(qi, 0.0, 1.0))
+                return float(
+                    PropsSI("H", "P", self.pressure_Pa, "Q", qi, self.coolprop_name)
+                )
+
+            if q.ndim == 0:
+                return one(float(q))
+            return np.vectorize(one)(q)
+        sat = self.saturation_enthalpies()
+        if sat is None:
+            # fallback : pas de latent heat
+            href = 200_000.0
+            out = href + self.cp * 50.0
+            return float(out) if q.ndim == 0 else np.full_like(q, out, dtype=float)
+        h_f, h_g = sat
+        out = h_f + q * (h_g - h_f)
+        return float(out) if out.ndim == 0 else out
+
+    def enthalpy(self, T_C: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
+        """Enthalpie massique h(T) [J/kg] à pression de circuit (phases mono uniquement).
+
+        Attention : à T = Tsat, (T, P) ne fixe pas l'état diphasique — CoolProp
+        ``H(T,P)`` saute de h_g à h_f de part et d'autre de Tsat. Pour un parcours
+        continu (condensation / évaporation), utiliser le bilan énergétique ou
+        ``enthalpy_from_quality``.
+        """
+        T = np.asarray(T_C, dtype=float)
+        sat = self.saturation_temperatures()
+        if self.backend == "CoolProp":
+            from CoolProp.CoolProp import PropsSI
+
+            t_eps = 1e-3  # °C — éviter la singularité exacte T=Tsat
+
             def one(t: float) -> float:
-                return float(PropsSI("H", "T", t + 273.15, "P", self.pressure_Pa, self.coolprop_name))
+                if sat is not None:
+                    t_l, t_v = sat
+                    # Sur le palier : ne pas appeler H(T,P) (ill-posé) → milieu de titre
+                    if t_l - t_eps <= t <= t_v + t_eps:
+                        return float(self.enthalpy_from_quality(0.5))
+                return float(
+                    PropsSI(
+                        "H",
+                        "T",
+                        t + 273.15,
+                        "P",
+                        self.pressure_Pa,
+                        self.coolprop_name,
+                    )
+                )
 
             if T.ndim == 0:
                 return one(float(T))
@@ -120,10 +181,52 @@ class FluidState:
     def isobar_enthalpy_curve(
         self, T_min_C: float, T_max_C: float, n: int = 200
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Courbe h(T) isobare pour le diagramme enthalpique."""
-        T = np.linspace(T_min_C, T_max_C, n)
-        h = np.asarray(self.enthalpy(T), dtype=float)
-        return T, h / 1000.0  # kJ/kg pour l'affichage
+        """Courbe h(T) isobare continue : liquide → (palier Q) → vapeur."""
+        sat = self.saturation_temperatures()
+        sat_h = self.saturation_enthalpies()
+        if sat is None or sat_h is None or T_max_C <= T_min_C:
+            T = np.linspace(T_min_C, T_max_C, n)
+            h = np.asarray(self.enthalpy(T), dtype=float)
+            return T, h / 1000.0
+
+        t_l, t_v = sat
+        h_f, h_g = sat_h
+        t_lo = min(t_l, t_v)
+        t_hi = max(t_l, t_v)
+        # Répartition des points : branches + palier diphasique à Tsat
+        n_tp = max(20, n // 5)
+        n_rest = max(n - n_tp, 4)
+        span_below = max(0.0, t_lo - T_min_C)
+        span_above = max(0.0, T_max_C - t_hi)
+        span_tot = span_below + span_above
+        if span_tot < 1e-12:
+            n_below, n_above = n_rest // 2, n_rest - n_rest // 2
+        else:
+            n_below = int(round(n_rest * span_below / span_tot))
+            n_above = n_rest - n_below
+        parts_T: List[np.ndarray] = []
+        parts_h: List[np.ndarray] = []
+        if n_below > 0 and T_min_C < t_lo:
+            T_liq = np.linspace(T_min_C, t_lo, n_below, endpoint=False)
+            parts_T.append(T_liq)
+            parts_h.append(np.asarray(self.enthalpy(T_liq), dtype=float))
+        # Palier isotherme diphasique : h_f → h_g à Tsat (courbe isobare continue)
+        Q = np.linspace(0.0, 1.0, n_tp)
+        parts_T.append(np.full(n_tp, 0.5 * (t_l + t_v)))
+        parts_h.append(np.asarray(self.enthalpy_from_quality(Q), dtype=float))
+        if n_above > 0 and T_max_C > t_hi:
+            T_vap = np.linspace(t_hi, T_max_C, n_above, endpoint=True)
+            # éviter le point exact Tsat déjà couvert
+            if abs(T_vap[0] - t_hi) < 1e-9 and len(T_vap) > 1:
+                T_vap = T_vap[1:]
+            if T_vap.size:
+                parts_T.append(T_vap)
+                parts_h.append(np.asarray(self.enthalpy(T_vap), dtype=float))
+        T = np.concatenate(parts_T)
+        h = np.concatenate(parts_h)
+        # Ordonner pour un tracé T croissant (le palier reste à Tsat)
+        order = np.argsort(T, kind="mergesort")
+        return T[order], h[order] / 1000.0
 
 
 def make_fluid_state(
@@ -633,13 +736,13 @@ class SimulationOutputs:
     T_ref_out: float
     T_F3_in: float
     Q_ref_W: float = 0.0
-    """Puissance échangée frigorigène [W] : P = ṁ·(h_in − h_out) à P circuit. >0 si le fluide se refroidit."""
+    """Puissance échangée frigorigène [W] : Σ ha·(T_ref−T_air) le long du serpentin. >0 si le fluide se refroidit."""
     Q_air_W: float = 0.0
     """Puissance côté air [W] : C_F1·(T_F1_out−T_F1_in) + C_F3·(T_F3_out−T_F3_in). >0 si l'air se réchauffe."""
     Q_cp_W: float = 0.0
     """Équivalent solveur à cp constant : ṁ·cp·(T_in − T_out) [W] (cohérent avec le modèle linéaire)."""
-    Q_method: str = "enthalpy"
-    """Méthode pour Q_ref_W : \"enthalpy\" (ṁ·Δh) ; repli \"cp_dT\" si |Δh| trop faible."""
+    Q_method: str = "energy_balance"
+    """Méthode pour Q_ref_W : \"energy_balance\" (Σ ha·ΔT) — évite le saut H(T,P) à Tsat."""
 
 
 @dataclass
@@ -768,17 +871,16 @@ def solve(config: SimulationConfig | None = None) -> SimulationResult:
     T_F3_out = float(np.mean(T_air_e1[0, :]))
     T_ref_out = float(T_ref_vec[index[path[-1]]])
 
-    # P = ṁ·Δh (enthalpies à P circuit) ; ṁ·cp·ΔT reste l'équivalent du solveur linéaire.
-    h_in = float(fluid.enthalpy(ref.T_in))
-    h_out = float(fluid.enthalpy(T_ref_out))
-    delta_h = h_in - h_out
+    # P échangée : ne pas utiliser H(T_out,P) si la trajectoire croise Tsat —
+    # PropsSI H(T,P) saute h_g→h_f et surestime Δh du latent heat. On intègre
+    # le bilan cellulaire (cohérent avec le solveur) : Σ ha·(T_ref−T_air).
     Q_cp_W = ref.mass_flow * fluid.cp * (ref.T_in - T_ref_out)
-    if abs(delta_h) > 1.0:  # J/kg
-        Q_ref_W = ref.mass_flow * delta_h
-        Q_method = "enthalpy"
-    else:
-        Q_ref_W = Q_cp_W
-        Q_method = "cp_dT"
+    Q_cells = 0.0
+    for cell in path:
+        k = index[cell]
+        Q_cells += ha * (float(T_ref_vec[k]) - float(T_air_vec[k]))
+    Q_ref_W = float(Q_cells)
+    Q_method = "energy_balance"
     Q_air_W = air.C_F1 * (T_F1_out - air.T_F1_in) + air.C_F3 * (T_F3_out - T_F3_in)
 
     return SimulationResult(
@@ -842,10 +944,25 @@ def air_row_mean_path(result: SimulationResult) -> Tuple[np.ndarray, List[str]]:
 
 
 def refrigerant_th_along_path(result: SimulationResult) -> Tuple[np.ndarray, np.ndarray]:
-    """Points (h [kJ/kg], T [°C]) frigorigène, une paire par cellule du serpentin."""
-    _, T_ref = temperatures_along_path(result)
-    h_kj = np.asarray(result.fluid.enthalpy(T_ref), dtype=float) / 1000.0
-    return h_kj, T_ref
+    """Points (h [kJ/kg], T [°C]) frigorigène le long du serpentin.
+
+    h est intégré par bilan énergétique cellulaire à partir de h(T_in, P),
+    pour rester continu à la traversée de Tsat (évite le saut CoolProp
+    H(T,P) ≈ h_g → h_f hors équilibre diphasique).
+    """
+    T_air, T_ref = temperatures_along_path(result)
+    fluid = result.fluid
+    m = result.config.refrigerant.mass_flow
+    ha = result.config.heat_transfer.h * result.config.heat_transfer.area
+    h_in = float(fluid.enthalpy(result.config.refrigerant.T_in))
+    h = np.empty(len(T_ref), dtype=float)
+    h_prev = h_in
+    for i in range(len(T_ref)):
+        # Q quittant le frigorigène dans la cellule i [W]
+        q_cell = ha * (float(T_ref[i]) - float(T_air[i]))
+        h_prev = h_prev - q_cell / m
+        h[i] = h_prev
+    return h / 1000.0, T_ref
 
 
 def format_map(data: np.ndarray, label: str) -> str:
@@ -886,7 +1003,7 @@ def describe_outputs(result: SimulationResult) -> str:
             f"T_mix → F3 (bas E1): {o.T_F3_in:.2f} °C (C_F3={result.mix.C_F3:.2f} W/K)",
             f"Tout_F3 (haut E1) : {o.T_F3_out:.2f} °C",
             f"Tout_ref          : {o.T_ref_out:.2f} °C",
-            f"P = ṁ·Δh (frigorigène) : {o.Q_ref_W:.1f} W  [{o.Q_method}] "
+            f"P frigorigène (bilan cellulaire) : {o.Q_ref_W:.1f} W  [{o.Q_method}] "
             f"(>0 = frigorigène se refroidit)",
             f"Q_air (C·ΔT)               : {o.Q_air_W:.1f} W  "
             f"(>0 = air se réchauffe)",

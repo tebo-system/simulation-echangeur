@@ -84,17 +84,27 @@ def plot_results(result, out_path: Path, show: bool) -> None:
     cmap = plt.cm.coolwarm.copy()
     cmap.set_bad(color="#e8e8e8")
 
-    def _panel(ax, data, title):
-        finite = data[np.isfinite(data)]
-        vmin, vmax = (finite.min(), finite.max()) if finite.size else (0.0, 1.0)
+    finite_maps = np.concatenate(
+        [
+            result.T_air[np.isfinite(result.T_air)],
+            result.T_ref[np.isfinite(result.T_ref)],
+        ]
+    )
+    if finite_maps.size == 0:
+        vmin, vmax = 0.0, 1.0
+    else:
+        vmin, vmax = float(finite_maps.min()), float(finite_maps.max())
         if abs(vmax - vmin) < 1e-9:
             vmax = vmin + 1.0
+    shared_norm = colors.Normalize(vmin=vmin, vmax=vmax)
+
+    def _panel(ax, data, title):
         im = ax.imshow(
             data,
             aspect="auto",
             origin="upper",
             cmap=cmap,
-            norm=colors.Normalize(vmin=vmin, vmax=vmax),
+            norm=shared_norm,
             interpolation="nearest",
         )
         # Séparateurs E2 | gap | E1

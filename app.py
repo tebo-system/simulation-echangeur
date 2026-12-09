@@ -228,9 +228,12 @@ def _shared_temperature_ylim(*series: np.ndarray) -> tuple[float, float]:
 
 
 def make_results_figure(result: SimulationResult) -> plt.Figure:
-    """Courbes T cellulaire (air + frigorigène, même échelle Y) + diagramme enthalpique."""
+    """Cartes 2D (échelle T partagée) + courbes T + diagramme T–h."""
+    from matplotlib import colors as mcolors
+
     o = result.outputs
     fluid = result.fluid
+    geom = result.geom
     path = result.path
     n_cells = len(path)
     cell_idx = np.arange(n_cells)
@@ -251,14 +254,58 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     T_curve_max = T_op_max + margin + 10.0
     T_iso, h_iso = fluid.isobar_enthalpy_curve(T_curve_min, T_curve_max)
 
-    fig = plt.figure(figsize=(14, 8), constrained_layout=True)
-    gs = fig.add_gridspec(2, 2, width_ratios=[1.4, 1.0])
+    # Échelle couleur commune air / frigorigène (cartes 2D)
+    finite_maps = np.concatenate(
+        [
+            result.T_air[np.isfinite(result.T_air)],
+            result.T_ref[np.isfinite(result.T_ref)],
+        ]
+    )
+    if finite_maps.size == 0:
+        vmin, vmax = 0.0, 1.0
+    else:
+        vmin = float(finite_maps.min())
+        vmax = float(finite_maps.max())
+        if abs(vmax - vmin) < 1e-9:
+            vmax = vmin + 1.0
+    cmap = plt.cm.coolwarm.copy()
+    cmap.set_bad(color="#e8e8e8")
+    norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
 
-    ax_air = fig.add_subplot(gs[0, 0])
-    ax_ref = fig.add_subplot(gs[1, 0], sharex=ax_air)
+    fig = plt.figure(figsize=(14, 11), constrained_layout=True)
+    gs = fig.add_gridspec(4, 2, width_ratios=[1.4, 1.0], height_ratios=[1.0, 1.0, 0.85, 0.85])
+
+    ax_map_air = fig.add_subplot(gs[0, 0])
+    ax_map_ref = fig.add_subplot(gs[1, 0])
+    ax_air = fig.add_subplot(gs[2, 0])
+    ax_ref = fig.add_subplot(gs[3, 0], sharex=ax_air)
     ax_h = fig.add_subplot(gs[:, 1])
 
-    # Haut : variation T air — un point par cellule (ordre serpentin, colocated)
+    def _map_panel(ax, data, title):
+        im = ax.imshow(
+            data,
+            aspect="auto",
+            origin="upper",
+            cmap=cmap,
+            norm=norm,
+            interpolation="nearest",
+        )
+        x_gap0 = geom.e2_cols - 0.5
+        x_gap1 = geom.e2_cols + geom.gap_cols - 0.5
+        ax.axvline(x_gap0, color="k", lw=1.0, ls="--", alpha=0.7)
+        ax.axvline(x_gap1, color="k", lw=1.0, ls="--", alpha=0.7)
+        ax.set_title(title)
+        ax.set_xlabel("Colonnes (E2 | gap | E1)")
+        ax.set_ylabel("Lignes (1 en haut)")
+        ax.set_yticks(range(geom.n_rows))
+        ax.set_yticklabels([f"L{j + 1}" for j in range(geom.n_rows)])
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="°C")
+        return im
+
+    _map_panel(ax_map_air, result.T_air, "Carte air (°C) — F1↓ E2, F3↑ E1")
+    _map_panel(ax_map_ref, result.T_ref, "Carte frigorigène (°C) — serpentin")
+
+    # Courbes T air / frigorigène — un point par cellule (ordre serpentin)
     ax_air.plot(
         cell_idx,
         T_air_path,
@@ -276,7 +323,6 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     ax_air.grid(True, alpha=0.3)
     ax_air.legend(loc="best", fontsize=8)
 
-    # Bas : évolution T frigorigène — un point par cellule le long du serpentin
     ax_ref.plot(
         cell_idx,
         T_ref_path,
@@ -302,23 +348,13 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     ax_ref.grid(True, alpha=0.3)
     ax_ref.legend(loc="best", fontsize=8)
 
-    # --- Diagramme T–h : frigorigène (h réel) + air (axe X secondaire = parcours) ---
+    # --- Diagramme T–h : isobare continue + parcours bilan énergétique ---
     ax_h.plot(
         h_iso,
         T_iso,
         color="#1f4e79",
         lw=2.0,
         label=f"Isobare P={fluid.pressure_Pa / 1e5:.2f} bar",
-    )
-    T_band = np.linspace(float(np.min(T_ref_th)), float(np.max(T_ref_th)), 50)
-    h_band = np.asarray(fluid.enthalpy(T_band), dtype=float) / 1000.0
-    ax_h.fill_betweenx(
-        T_band,
-        h_band.min() - 5,
-        h_band.max() + 5,
-        color="#f4a261",
-        alpha=0.25,
-        label="Plage opératoire ref.",
     )
     ax_h.plot(
         h_ref_path,
@@ -327,7 +363,7 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         color="#e76f51",
         ms=3.0,
         lw=1.6,
-        label="Frigorigène (1 pt / cellule)",
+        label="Frigorigène (h bilan, 1 pt / cellule)",
     )
     sat = fluid.saturation_temperatures()
     if sat is not None:
@@ -335,6 +371,10 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
         ax_h.axhline(t_l, color="#2a9d8f", ls=":", lw=1.2, label=f"Tsat≈{t_l:.1f} °C")
         if abs(t_v - t_l) > 0.05:
             ax_h.axhline(t_v, color="#2a9d8f", ls="--", lw=1.0)
+        sat_h = fluid.saturation_enthalpies()
+        if sat_h is not None:
+            h_f, h_g = sat_h[0] / 1000.0, sat_h[1] / 1000.0
+            ax_h.axvspan(h_f, h_g, color="#2a9d8f", alpha=0.08, label="Zone diphasique")
 
     # Air : pas d'enthalpie frigorigène — axe X supérieur = étape de parcours (8 pts)
     ax_h_air = ax_h.twiny()
@@ -360,7 +400,6 @@ def make_results_figure(result: SimulationResult) -> plt.Figure:
     ax_h.set_title(f"Diagramme T–h — {fluid.label} ({fluid.backend})")
     ax_h.grid(True, alpha=0.3)
 
-    # Légende combinée (deux axes)
     handles_h, labels_h = ax_h.get_legend_handles_labels()
     handles_a, labels_a = ax_h_air.get_legend_handles_labels()
     ax_h.legend(handles_h + handles_a, labels_h + labels_a, loc="best", fontsize=7)
@@ -382,11 +421,11 @@ def render_metrics(result: SimulationResult) -> None:
 
     p1, p2, p3 = st.columns(3)
     p1.metric(
-        "P = ṁ·Δh (frigorigène)",
+        "P frigorigène (bilan)",
         f"{o.Q_ref_W:.1f} W",
         help=(
-            "Puissance échangée côté frigorigène : P = ṁ·(h_in − h_out) "
-            "avec h(T) à pression de circuit (CoolProp / fallback). "
+            "Puissance échangée côté frigorigène : Σ ha·(T_ref−T_air) "
+            "le long du serpentin (évite le saut H(T,P) à Tsat). "
             ">0 si le frigorigène se refroidit."
         ),
     )
