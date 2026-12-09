@@ -142,7 +142,7 @@ def build_config_from_sidebar() -> SimulationConfig:
     )
     tube_od_mm = st.sidebar.number_input(
         "Ø extérieur tube [mm] (hyp.)",
-        value=8.0,
+        value=5.0,
         min_value=1.0,
         step=0.5,
         format="%.1f",

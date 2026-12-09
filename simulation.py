@@ -458,7 +458,7 @@ CELL_WIDTH_M = 0.04
 TUBE_PITCH_M = 0.02
 FIN_PITCH_M = 0.002
 FIN_THICKNESS_M = 0.0001
-TUBE_OD_M = 0.008  # Ø extérieur tube (hypothèse documentée)
+TUBE_OD_M = 0.005  # Ø extérieur tube (hypothèse documentée)
 # Ondulation : amplitude ~0.4 mm, facteur d'aire développée dans [1.1, 1.3]
 CORRUGATION_AMPLITUDE_M = 0.0004
 CORRUGATION_AREA_FACTOR = 1.20
