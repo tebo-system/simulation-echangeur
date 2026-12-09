@@ -599,8 +599,8 @@ def main() -> None:
 
     st.markdown("#### Cartes 2D (survol → T à 0,1 °C)")
     fig_air, fig_ref = make_temperature_maps_plotly(result)
-    st.plotly_chart(fig_air, use_container_width=True)
-    st.plotly_chart(fig_ref, use_container_width=True)
+    st.plotly_chart(fig_air, width="stretch")
+    st.plotly_chart(fig_ref, width="stretch")
     st.caption(
         "Frigorigène : colonnes **E2 IO** / **E1 IO** = Tin et Tout de chaque ligne "
         "(bloc) du serpentin — visibles au survol."
