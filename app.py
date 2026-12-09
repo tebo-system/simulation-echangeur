@@ -15,13 +15,18 @@ import numpy as np
 import streamlit as st
 
 from simulation import (
+    CP_AIR_DEFAULT,
+    RHO_AIR_DEFAULT,
     AirInput,
     E1,
+    FinGeometry,
     HeatTransferParams,
     RefrigerantInput,
     SimulationConfig,
     SimulationResult,
     air_row_mean_path,
+    air_side_ht_from_geometry,
+    capacity_from_volume_m3h,
     describe_outputs,
     list_fluids,
     refrigerant_th_along_path,
@@ -72,49 +77,118 @@ def build_config_from_sidebar() -> SimulationConfig:
         format="%.2f",
     )
     st.sidebar.caption(
-        "**C_F1 / C_F2** = débits-capacités air [W/K] = ṁ_air·cp_air. "
-        "C_F1 traverse E2 (F1) ; C_F2 se mélange ensuite ; C_F3 = C_F1+C_F2 traverse E1."
+        "Débits volumiques air [m³/h]. En interne : "
+        "C [W/K] = ρ · (V̇/3600) · cp_air avec ρ≈1,2 kg/m³, cp≈1005 J/(kg·K). "
+        "F1 traverse E2 ; F2 se mélange ; F3 = F1+F2 traverse E1."
     )
-    C_F1 = st.sidebar.number_input(
-        "C_F1 [W/K] — débit-capacité air F1 (E2)",
-        value=25.0,
+    V_F1_m3h = st.sidebar.number_input(
+        "V̇_F1 [m³/h] — débit volumique air F1 (E2)",
+        value=30.0,
         min_value=1e-6,
         step=1.0,
-        format="%.2f",
+        format="%.1f",
         help=(
-            "Débit-capacité du flux d'air F1 : C_F1 = ṁ_F1 · cp_air [W/K]. "
-            "Utilisé dans le bilan énergétique cellulaire d'E2 (F1 haut→bas). "
-            "Ce n'est pas un débit massique seul, ni un coefficient de transfert h."
+            "Débit volumique du flux d'air F1 [m³/h]. "
+            "Converti en débit-capacité C_F1 = ρ · (V̇_F1/3600) · cp_air [W/K] "
+            "pour le bilan énergétique cellulaire d'E2 (F1 haut→bas)."
         ),
     )
-    C_F2 = st.sidebar.number_input(
-        "C_F2 [W/K] — débit-capacité air F2 (mélange)",
-        value=15.0,
+    V_F2_m3h = st.sidebar.number_input(
+        "V̇_F2 [m³/h] — débit volumique air F2 (mélange)",
+        value=150.0,
         min_value=0.0,
-        step=1.0,
-        format="%.2f",
-        help=(
-            "Débit-capacité du flux d'air F2 : C_F2 = ṁ_F2 · cp_air [W/K]. "
-            "F2 se mélange à la sortie de F1 (bas E2) pour former F3 ; "
-            "C_F3 = C_F1 + C_F2 alimente E1 (bas→haut)."
-        ),
-    )
-
-    st.sidebar.subheader("Transfert thermique")
-    h = st.sidebar.number_input(
-        "Coefficient h [W/(m²·K)]",
-        value=80.0,
-        min_value=1e-6,
         step=5.0,
         format="%.1f",
+        help=(
+            "Débit volumique du flux d'air F2 [m³/h]. "
+            "C_F2 = ρ · (V̇_F2/3600) · cp_air ; F2 se mélange à la sortie F1 "
+            "pour former F3 (C_F3 = C_F1 + C_F2) qui alimente E1 (bas→haut)."
+        ),
     )
-    area = st.sidebar.number_input(
-        "Surface cellule area [m²]",
-        value=0.02,
-        min_value=1e-6,
-        step=0.005,
-        format="%.4f",
+    # C_F dérivés (info uniquement — pas des réglages)
+    C_F1_info = capacity_from_volume_m3h(float(V_F1_m3h), RHO_AIR_DEFAULT, CP_AIR_DEFAULT)
+    C_F2_info = capacity_from_volume_m3h(float(V_F2_m3h), RHO_AIR_DEFAULT, CP_AIR_DEFAULT)
+    st.sidebar.caption(
+        f"C_F dérivés (internes) : C_F1 ≈ {C_F1_info:.2f} W/K · "
+        f"C_F2 ≈ {C_F2_info:.2f} W/K · C_F3 ≈ {C_F1_info + C_F2_info:.2f} W/K"
     )
+
+    st.sidebar.subheader("Géométrie ailettes (tôles ondulées)")
+    st.sidebar.caption(
+        "Cellule **2 cm** (axe air) × **4 cm** (largeur). "
+        "h air dérivé de la surface développée + convection compacte "
+        "(Dittus–Boelter × facteur ondulation, esprit Kays–London)."
+    )
+    fin_pitch_mm = st.sidebar.number_input(
+        "Pas d'ailettes [mm]",
+        value=2.0,
+        min_value=0.2,
+        step=0.1,
+        format="%.2f",
+    )
+    fin_thickness_mm = st.sidebar.number_input(
+        "Épaisseur ailette [mm]",
+        value=0.1,
+        min_value=0.01,
+        step=0.01,
+        format="%.2f",
+    )
+    tube_pitch_mm = st.sidebar.number_input(
+        "Pas de tubes [mm]",
+        value=20.0,
+        min_value=1.0,
+        step=1.0,
+        format="%.1f",
+    )
+    tube_od_mm = st.sidebar.number_input(
+        "Ø extérieur tube [mm] (hyp.)",
+        value=8.0,
+        min_value=1.0,
+        step=0.5,
+        format="%.1f",
+        help="Non fourni dans le cahier des charges — hypothèse documentée pour A_tube et trous d'ailettes.",
+    )
+    corr_area = st.sidebar.slider(
+        "Facteur d'aire ondulée f_aire",
+        min_value=1.10,
+        max_value=1.30,
+        value=1.20,
+        step=0.01,
+        help="Aire développée / aire projetée (amplitude ondulation ≈ 0,4 mm).",
+    )
+
+    fin_geom = FinGeometry(
+        fin_pitch_m=float(fin_pitch_mm) * 1e-3,
+        fin_thickness_m=float(fin_thickness_mm) * 1e-3,
+        tube_pitch_m=float(tube_pitch_mm) * 1e-3,
+        tube_od_m=float(tube_od_mm) * 1e-3,
+        corrugation_area_factor=float(corr_area),
+    )
+    # Face E2 = 4 colonnes (défaut géométrie modèle)
+    derived_ht = air_side_ht_from_geometry(
+        fin_geom,
+        V_m3h=float(V_F1_m3h),
+        n_cols_face=4,
+    )
+    st.sidebar.caption(
+        f"n_fins≈{derived_ht.n_fins:.1f} · A_fins={derived_ht.A_fins*1e4:.1f} cm² · "
+        f"A_tube={derived_ht.A_tube*1e4:.1f} cm² · A_tot={derived_ht.area*1e4:.1f} cm²/cell\n\n"
+        f"h dérivé ≈ **{derived_ht.h:.1f}** W/(m²·K) "
+        f"(Re≈{derived_ht.Re:.0f}, Nu≈{derived_ht.Nu:.2f}, U≈{derived_ht.U_max:.2f} m/s)"
+    )
+
+    override_h = st.sidebar.checkbox("Forcer h manuellement", value=False)
+    if override_h:
+        h = st.sidebar.number_input(
+            "h air forcé [W/(m²·K)]",
+            value=float(derived_ht.h),
+            min_value=1e-6,
+            step=5.0,
+            format="%.1f",
+        )
+    else:
+        h = derived_ht.h
+    area = derived_ht.area  # toujours géométrie (pas un réglage libre)
 
     return SimulationConfig(
         refrigerant=RefrigerantInput(
@@ -126,10 +200,15 @@ def build_config_from_sidebar() -> SimulationConfig:
         air=AirInput(
             T_F1_in=float(T_F1_in),
             T_F2_in=float(T_F2_in),
-            C_F1=float(C_F1),
-            C_F2=float(C_F2),
+            V_F1_m3h=float(V_F1_m3h),
+            V_F2_m3h=float(V_F2_m3h),
         ),
-        heat_transfer=HeatTransferParams(h=float(h), area=float(area)),
+        heat_transfer=HeatTransferParams(
+            h=float(h),
+            area=float(area),
+            derived=derived_ht,
+        ),
+        fin_geometry=fin_geom,
     )
 
 

@@ -49,8 +49,9 @@ def build_default_config():
             mass_flow=0.03,
             pressure_Pa=1_800_000.0,
         ),
-        air=AirInput(T_F1_in=-10.0, T_F2_in=18.0, C_F1=25.0, C_F2=15.0),
-        heat_transfer=HeatTransferParams(h=80.0, area=0.02),
+        air=AirInput(T_F1_in=-10.0, T_F2_in=18.0, V_F1_m3h=30.0, V_F2_m3h=150.0),
+        # h / area dérivés de la géométrie ailettes ondulées (défaut)
+        heat_transfer=HeatTransferParams(),
     )
 
 

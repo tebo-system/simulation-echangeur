@@ -13,6 +13,7 @@ Pilotage via ``SimulationConfig`` / ``config_from_dict``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
@@ -229,24 +230,245 @@ class RefrigerantInput:
     """Pression du circuit frigorigène [Pa] (uniforme)."""
 
 
+# Air : conversion débit volumique → débit-capacité
+# C [W/K] = ρ · (V̇_m3h / 3600) · cp_air
+RHO_AIR_DEFAULT = 1.2  # kg/m³
+CP_AIR_DEFAULT = 1005.0  # J/(kg·K)
+V_F1_M3H_DEFAULT = 30.0  # m³/h
+V_F2_M3H_DEFAULT = 150.0  # m³/h
+
+
+def capacity_from_volume_m3h(
+    V_m3h: float,
+    rho: float = RHO_AIR_DEFAULT,
+    cp: float = CP_AIR_DEFAULT,
+) -> float:
+    """C [W/K] = ρ · (V̇ [m³/h] / 3600) · cp_air."""
+    return float(rho) * (float(V_m3h) / 3600.0) * float(cp)
+
+
+def volume_m3h_from_capacity(
+    C_WK: float,
+    rho: float = RHO_AIR_DEFAULT,
+    cp: float = CP_AIR_DEFAULT,
+) -> float:
+    """Inverse : V̇ [m³/h] = C · 3600 / (ρ · cp)."""
+    return float(C_WK) * 3600.0 / (float(rho) * float(cp))
+
+
 @dataclass
 class AirInput:
     T_F1_in: float = -10.0
     T_F2_in: float = 18.0
-    C_F1: float = 25.0
-    """Débit-capacité F1 = ṁ·cp [W/K]."""
-    C_F2: float = 15.0
-    cp_air: float = 1005.0
+    V_F1_m3h: float = V_F1_M3H_DEFAULT
+    """Débit volumique air F1 [m³/h] (traverse E2)."""
+    V_F2_m3h: float = V_F2_M3H_DEFAULT
+    """Débit volumique air F2 [m³/h] (mélange → F3)."""
+    rho_air: float = RHO_AIR_DEFAULT
+    """Masse volumique air [kg/m³] pour C = ρ·V̇·cp."""
+    cp_air: float = CP_AIR_DEFAULT
+    """Capacité thermique massique air [J/(kg·K)]."""
+
+    @property
+    def C_F1(self) -> float:
+        """Débit-capacité F1 [W/K] dérivé : ρ · (V̇_F1/3600) · cp."""
+        return capacity_from_volume_m3h(self.V_F1_m3h, self.rho_air, self.cp_air)
+
+    @property
+    def C_F2(self) -> float:
+        """Débit-capacité F2 [W/K] dérivé : ρ · (V̇_F2/3600) · cp."""
+        return capacity_from_volume_m3h(self.V_F2_m3h, self.rho_air, self.cp_air)
 
     @property
     def C_F3(self) -> float:
         return self.C_F1 + self.C_F2
 
 
+# ---------------------------------------------------------------------------
+# Géométrie ailettes ondulées → h air + surface développée par cellule
+# ---------------------------------------------------------------------------
+
+# Cellule modèle : 2 cm (axe air) × 4 cm (largeur) ; pas de tube 20 mm
+CELL_HEIGHT_M = 0.02  # axe air
+CELL_WIDTH_M = 0.04
+TUBE_PITCH_M = 0.02
+FIN_PITCH_M = 0.002
+FIN_THICKNESS_M = 0.0001
+TUBE_OD_M = 0.008  # Ø extérieur tube (hypothèse documentée)
+# Ondulation : amplitude ~0.4 mm, facteur d'aire développée dans [1.1, 1.3]
+CORRUGATION_AMPLITUDE_M = 0.0004
+CORRUGATION_AREA_FACTOR = 1.20
+# Majoration h côté air (ailettes ondulées / Kays–London compact)
+CORRUGATION_HT_FACTOR = 1.45
+
+# Propriétés air (ordre 0–20 °C) pour corrélation convective
+K_AIR = 0.0257  # W/(m·K)
+MU_AIR = 1.8e-5  # Pa·s
+PR_AIR = 0.71
+
+
+@dataclass
+class FinGeometry:
+    """Géométrie ailette / tube pour le calcul h et area côté air."""
+
+    cell_height_m: float = CELL_HEIGHT_M
+    cell_width_m: float = CELL_WIDTH_M
+    tube_pitch_m: float = TUBE_PITCH_M
+    fin_pitch_m: float = FIN_PITCH_M
+    fin_thickness_m: float = FIN_THICKNESS_M
+    tube_od_m: float = TUBE_OD_M
+    corrugation_amplitude_m: float = CORRUGATION_AMPLITUDE_M
+    corrugation_area_factor: float = CORRUGATION_AREA_FACTOR
+    corrugation_ht_factor: float = CORRUGATION_HT_FACTOR
+
+    def __post_init__(self) -> None:
+        if self.cell_height_m <= 0 or self.cell_width_m <= 0:
+            raise ValueError("dimensions cellule > 0 requises")
+        if self.fin_pitch_m <= self.fin_thickness_m:
+            raise ValueError("fin_pitch doit être > fin_thickness")
+        if not (1.05 <= self.corrugation_area_factor <= 1.4):
+            raise ValueError("corrugation_area_factor typiquement dans [1.1, 1.3]")
+        if self.tube_od_m <= 0 or self.tube_od_m >= self.tube_pitch_m:
+            raise ValueError("0 < tube_od < tube_pitch requis")
+
+    @property
+    def n_fins(self) -> float:
+        """n_fins ≈ hauteur (axe air) / pas d'ailette."""
+        return self.cell_height_m / self.fin_pitch_m
+
+    @property
+    def n_tubes(self) -> float:
+        """Nombre de tubes par cellule (largeur / pas de tube)."""
+        return self.cell_width_m / self.tube_pitch_m
+
+    @property
+    def fin_spacing_m(self) -> float:
+        return self.fin_pitch_m - self.fin_thickness_m
+
+    @property
+    def hydraulic_diameter_m(self) -> float:
+        """D_h ≈ 2·s pour canaux entre tôles (compact)."""
+        return 2.0 * self.fin_spacing_m
+
+
+@dataclass
+class AirSideHTResult:
+    h: float
+    """Coefficient de convection côté air [W/(m²·K)]."""
+    area: float
+    """Surface développée par cellule [m²] (ailettes + base tube)."""
+    A_fins: float
+    A_tube: float
+    n_fins: float
+    Re: float
+    Nu: float
+    U_max: float
+    D_h: float
+    assumptions: str
+
+
+def developed_area_per_cell(geom: FinGeometry) -> Tuple[float, float, float]:
+    """
+    Surface développée par cellule : ailettes ondulées + base tube.
+
+    - n_fins ≈ H_cell / p_f
+    - Aire projetée 2 faces : 2 · (W·S_t − n_tubes·π·D_o²/4) · n_fins
+      (S_t = profondeur d'une rangée = pas de tube)
+    - A_fins = A_proj · f_corr (ondulation, f≈1.1–1.3)
+    - A_tube = n_tubes · π · D_o · n_fins · (p_f − t_f)
+    """
+    n_f = geom.n_fins
+    n_t = geom.n_tubes
+    hole = n_t * math.pi * geom.tube_od_m**2 / 4.0
+    A_one_fin_both_sides = 2.0 * max(geom.cell_width_m * geom.tube_pitch_m - hole, 0.0)
+    A_fins_proj = n_f * A_one_fin_both_sides
+    A_fins = A_fins_proj * geom.corrugation_area_factor
+    A_tube = n_t * math.pi * geom.tube_od_m * n_f * geom.fin_spacing_m
+    return A_fins + A_tube, A_fins, A_tube
+
+
+def free_flow_area_per_cell(geom: FinGeometry) -> float:
+    """Section de passage min. par cellule (entre tubes × ouverture ailettes)."""
+    W_eff = max(geom.cell_width_m - geom.n_tubes * geom.tube_od_m, 1e-9)
+    # Porosité le long de l'axe air : s / p_f
+    return W_eff * geom.tube_pitch_m * (geom.fin_spacing_m / geom.fin_pitch_m)
+
+
+def air_side_ht_from_geometry(
+    geom: FinGeometry | None = None,
+    V_m3h: float = V_F1_M3H_DEFAULT,
+    n_cols_face: int = 4,
+    rho: float = RHO_AIR_DEFAULT,
+) -> AirSideHTResult:
+    """
+    h et area côté air à partir de la géométrie (tôles ondulées).
+
+    Convection : type Dittus–Boelter / compact, majoré pour ondulation
+    (esprit Kays–London wavy) :
+        Nu = 0.023 · Re_Dh^0.8 · Pr^0.4 · η_corr
+        h  = Nu · k_air / D_h
+    Vitesse : U = V̇ / (n_cols · A_ff_cell), V̇ en m³/s (réf. F1 / face E2).
+    """
+    geom = geom or FinGeometry()
+    A_tot, A_fins, A_tube = developed_area_per_cell(geom)
+    A_ff = free_flow_area_per_cell(geom) * max(int(n_cols_face), 1)
+    V_m3s = float(V_m3h) / 3600.0
+    U = V_m3s / max(A_ff, 1e-12)
+    D_h = geom.hydraulic_diameter_m
+    Re = rho * U * D_h / MU_AIR
+    Re_eff = max(Re, 1.0)
+    # Dittus–Boelter (chauffage fluide) × facteur ondulation compact
+    Nu_db = 0.023 * (Re_eff**0.8) * (PR_AIR**0.4)
+    Nu = Nu_db * geom.corrugation_ht_factor
+    h = Nu * K_AIR / D_h
+    assumptions = (
+        f"Cellule {geom.cell_height_m*100:.0f}×{geom.cell_width_m*100:.0f} cm "
+        f"(H air × largeur); S_t={geom.tube_pitch_m*1e3:.0f} mm; "
+        f"p_f={geom.fin_pitch_m*1e3:.1f} mm; t_f={geom.fin_thickness_m*1e3:.2f} mm; "
+        f"D_o={geom.tube_od_m*1e3:.1f} mm (hyp.); "
+        f"ondulation a≈{geom.corrugation_amplitude_m*1e3:.2f} mm, "
+        f"f_aire={geom.corrugation_area_factor:.2f}, η_h={geom.corrugation_ht_factor:.2f}; "
+        f"Nu=0.023 Re^0.8 Pr^0.4·η_h; U via V̇={V_m3h:.1f} m³/h sur {n_cols_face} cols"
+    )
+    return AirSideHTResult(
+        h=float(h),
+        area=float(A_tot),
+        A_fins=float(A_fins),
+        A_tube=float(A_tube),
+        n_fins=float(geom.n_fins),
+        Re=float(Re),
+        Nu=float(Nu),
+        U_max=float(U),
+        D_h=float(D_h),
+        assumptions=assumptions,
+    )
+
+
+def default_heat_transfer_params(
+    V_m3h: float = V_F1_M3H_DEFAULT,
+    n_cols_face: int = 4,
+) -> "HeatTransferParams":
+    ht = air_side_ht_from_geometry(V_m3h=V_m3h, n_cols_face=n_cols_face)
+    return HeatTransferParams(h=ht.h, area=ht.area, derived=ht)
+
+
 @dataclass
 class HeatTransferParams:
-    h: float = 80.0
-    area: float = 0.02
+    h: float = 0.0
+    area: float = 0.0
+    derived: Optional[AirSideHTResult] = field(default=None, repr=False)
+    """Résultat géométrique (info) ; None si h saisi manuellement sans dérivation."""
+
+    def __post_init__(self) -> None:
+        # Défaut = géométrie ondulée si h/area non fournis
+        if self.h <= 0 or self.area <= 0:
+            d = air_side_ht_from_geometry()
+            if self.h <= 0:
+                self.h = d.h
+            if self.area <= 0:
+                self.area = d.area
+            if self.derived is None:
+                self.derived = d
 
 
 @dataclass
@@ -269,6 +491,7 @@ class SimulationConfig:
     air: AirInput = field(default_factory=AirInput)
     heat_transfer: HeatTransferParams = field(default_factory=HeatTransferParams)
     geometry: Geometry = field(default_factory=Geometry)
+    fin_geometry: FinGeometry = field(default_factory=FinGeometry)
     exchangers: List[ExchangerConfig] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -276,10 +499,14 @@ class SimulationConfig:
             self.exchangers = default_exchanger_configs()
         if self.refrigerant.mass_flow <= 0:
             raise ValueError("refrigerant.mass_flow doit être > 0")
-        if self.air.C_F1 <= 0 or self.air.C_F2 < 0:
-            raise ValueError("air.C_F1 > 0 et air.C_F2 >= 0 requis")
+        if self.air.V_F1_m3h <= 0 or self.air.V_F2_m3h < 0:
+            raise ValueError("air.V_F1_m3h > 0 et air.V_F2_m3h >= 0 requis")
+        if self.air.rho_air <= 0 or self.air.cp_air <= 0:
+            raise ValueError("air.rho_air > 0 et air.cp_air > 0 requis")
         if self.refrigerant.pressure_Pa <= 0:
             raise ValueError("refrigerant.pressure_Pa doit être > 0")
+        if self.heat_transfer.h <= 0 or self.heat_transfer.area <= 0:
+            raise ValueError("heat_transfer.h > 0 et area > 0 requis")
 
     def resolved_geometry(self) -> Geometry:
         left = next(c for c in self.exchangers if c.side == "left")
@@ -294,11 +521,28 @@ class SimulationConfig:
         )
 
 
+def _air_volume_from_dict(
+    air_d: dict,
+    key_v: str,
+    key_c: str,
+    default_v: float,
+    rho: float,
+    cp: float,
+) -> float:
+    """Préfère V̇ [m³/h] ; sinon convertit un C_F legacy [W/K]."""
+    if key_v in air_d:
+        return float(air_d[key_v])
+    if key_c in air_d:
+        return volume_m3h_from_capacity(float(air_d[key_c]), rho, cp)
+    return default_v
+
+
 def config_from_dict(data: dict) -> SimulationConfig:
     ref_d = data.get("refrigerant", {})
     air_d = data.get("air", {})
     ht_d = data.get("heat_transfer", {})
     geom_d = data.get("geometry", {})
+    fin_d = data.get("fin_geometry", {})
     ex_d = data.get("exchangers")
     exchangers = []
     if ex_d:
@@ -310,6 +554,41 @@ def config_from_dict(data: dict) -> SimulationConfig:
                     side=str(item["side"]),
                 )
             )
+    rho = float(air_d.get("rho_air", RHO_AIR_DEFAULT))
+    cp = float(air_d.get("cp_air", CP_AIR_DEFAULT))
+    V_F1 = _air_volume_from_dict(
+        air_d, "V_F1_m3h", "C_F1", V_F1_M3H_DEFAULT, rho, cp
+    )
+    V_F2 = _air_volume_from_dict(
+        air_d, "V_F2_m3h", "C_F2", V_F2_M3H_DEFAULT, rho, cp
+    )
+    fin_geom = FinGeometry(
+        cell_height_m=float(fin_d.get("cell_height_m", CELL_HEIGHT_M)),
+        cell_width_m=float(fin_d.get("cell_width_m", CELL_WIDTH_M)),
+        tube_pitch_m=float(fin_d.get("tube_pitch_m", TUBE_PITCH_M)),
+        fin_pitch_m=float(fin_d.get("fin_pitch_m", FIN_PITCH_M)),
+        fin_thickness_m=float(fin_d.get("fin_thickness_m", FIN_THICKNESS_M)),
+        tube_od_m=float(fin_d.get("tube_od_m", TUBE_OD_M)),
+        corrugation_amplitude_m=float(
+            fin_d.get("corrugation_amplitude_m", CORRUGATION_AMPLITUDE_M)
+        ),
+        corrugation_area_factor=float(
+            fin_d.get("corrugation_area_factor", CORRUGATION_AREA_FACTOR)
+        ),
+        corrugation_ht_factor=float(
+            fin_d.get("corrugation_ht_factor", CORRUGATION_HT_FACTOR)
+        ),
+    )
+    n_cols_face = 4
+    if exchangers:
+        left = next((e for e in exchangers if e.side == "left"), None)
+        if left is not None:
+            n_cols_face = left.n_cols
+    derived = air_side_ht_from_geometry(
+        fin_geom, V_m3h=V_F1, n_cols_face=n_cols_face, rho=rho
+    )
+    h_val = float(ht_d["h"]) if "h" in ht_d else derived.h
+    area_val = float(ht_d["area"]) if "area" in ht_d else derived.area
     return SimulationConfig(
         refrigerant=RefrigerantInput(
             fluid=str(ref_d.get("fluid", DEFAULT_FLUID)),
@@ -320,15 +599,14 @@ def config_from_dict(data: dict) -> SimulationConfig:
         air=AirInput(
             T_F1_in=float(air_d.get("T_F1_in", -10.0)),
             T_F2_in=float(air_d.get("T_F2_in", 18.0)),
-            C_F1=float(air_d.get("C_F1", 25.0)),
-            C_F2=float(air_d.get("C_F2", 15.0)),
-            cp_air=float(air_d.get("cp_air", 1005.0)),
+            V_F1_m3h=V_F1,
+            V_F2_m3h=V_F2,
+            rho_air=rho,
+            cp_air=cp,
         ),
-        heat_transfer=HeatTransferParams(
-            h=float(ht_d.get("h", 80.0)),
-            area=float(ht_d.get("area", 0.02)),
-        ),
+        heat_transfer=HeatTransferParams(h=h_val, area=area_val, derived=derived),
         geometry=Geometry(gap_cols=int(geom_d.get("gap_cols", 2))),
+        fin_geometry=fin_geom,
         exchangers=exchangers,
     )
 
@@ -584,18 +862,36 @@ def format_map(data: np.ndarray, label: str) -> str:
 
 def describe_outputs(result: SimulationResult) -> str:
     o, f, r = result.outputs, result.fluid, result.config.refrigerant
-    return (
+    air = result.config.air
+    ht = result.config.heat_transfer
+    lines = [
         f"Fluide : {f.label} ({f.coolprop_name}), backend={f.backend}, "
-        f"P={r.pressure_Pa/1e5:.2f} bar, cp≈{f.cp:.0f} J/(kg·K)\n"
-        f"ṁ_ref={r.mass_flow} kg/s, T_in_ref={r.T_in:.2f} °C\n"
-        f"Tout_F1 (bas E2)  : {o.T_F1_out:.2f} °C\n"
-        f"T_mix → F3 (bas E1): {o.T_F3_in:.2f} °C (C_F3={result.mix.C_F3:.2f} W/K)\n"
-        f"Tout_F3 (haut E1) : {o.T_F3_out:.2f} °C\n"
-        f"Tout_ref          : {o.T_ref_out:.2f} °C\n"
-        f"P = ṁ·Δh (frigorigène) : {o.Q_ref_W:.1f} W  [{o.Q_method}] "
-        f"(>0 = frigorigène se refroidit)\n"
-        f"Q_air (C·ΔT)               : {o.Q_air_W:.1f} W  "
-        f"(>0 = air se réchauffe)\n"
-        f"Q_cp (ṁ·cp·ΔT, solveur)    : {o.Q_cp_W:.1f} W  "
-        f"(équivalent modèle linéaire)"
+        f"P={r.pressure_Pa/1e5:.2f} bar, cp≈{f.cp:.0f} J/(kg·K)",
+        f"ṁ_ref={r.mass_flow} kg/s, T_in_ref={r.T_in:.2f} °C",
+        f"Air V̇_F1={air.V_F1_m3h:.1f} m³/h → C_F1={air.C_F1:.2f} W/K ; "
+        f"V̇_F2={air.V_F2_m3h:.1f} m³/h → C_F2={air.C_F2:.2f} W/K "
+        f"(ρ={air.rho_air:.2f} kg/m³, cp={air.cp_air:.0f} J/(kg·K))",
+        f"HT air : h={ht.h:.1f} W/(m²·K), area={ht.area:.4f} m²/cellule",
+    ]
+    if ht.derived is not None:
+        d = ht.derived
+        lines.append(
+            f"  dérivé géom. : A_fins={d.A_fins:.4f} m², A_tube={d.A_tube:.4f} m², "
+            f"n_fins≈{d.n_fins:.1f}, Re≈{d.Re:.0f}, Nu≈{d.Nu:.2f}, U≈{d.U_max:.2f} m/s"
+        )
+        lines.append(f"  {d.assumptions}")
+    lines.extend(
+        [
+            f"Tout_F1 (bas E2)  : {o.T_F1_out:.2f} °C",
+            f"T_mix → F3 (bas E1): {o.T_F3_in:.2f} °C (C_F3={result.mix.C_F3:.2f} W/K)",
+            f"Tout_F3 (haut E1) : {o.T_F3_out:.2f} °C",
+            f"Tout_ref          : {o.T_ref_out:.2f} °C",
+            f"P = ṁ·Δh (frigorigène) : {o.Q_ref_W:.1f} W  [{o.Q_method}] "
+            f"(>0 = frigorigène se refroidit)",
+            f"Q_air (C·ΔT)               : {o.Q_air_W:.1f} W  "
+            f"(>0 = air se réchauffe)",
+            f"Q_cp (ṁ·cp·ΔT, solveur)    : {o.Q_cp_W:.1f} W  "
+            f"(équivalent modèle linéaire)",
+        ]
     )
+    return "\n".join(lines)

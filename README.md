@@ -27,8 +27,10 @@ lignes  [ E2 4×4 ]  [ gap ]  [ E1 4×16 ]
 
 - **F1** : haut → bas à travers E2.  
 - **F2** : arrive par le bas, se mélange à F1 sortant de E2.  
-- **F3** = F1+F2 (débits-capacités) : bas → haut à travers E1, sortie en haut.  
-  Température d’entrée F3 = mélange énergétique (bilan ṁ·cp) de la sortie F1 et de F2.
+- **F3** = F1+F2 : bas → haut à travers E1, sortie en haut.  
+  Débits saisis en **m³/h** ; conversion interne  
+  `C [W/K] = ρ · (V̇_m3h / 3600) · cp_air` (ρ≈1,2 kg/m³, cp≈1005 J/(kg·K)).  
+  Température d’entrée F3 = mélange énergétique (bilan C·T) de la sortie F1 et de F2.
 
 ### Modèle cellulaire
 
@@ -46,6 +48,10 @@ Via `SimulationConfig` (ou `config_from_dict`) — **sans modifier le solveur** 
 | Débit massique ref. | `refrigerant.mass_flow` |
 | Tin F1 | `air.T_F1_in` |
 | Tin F2 | `air.T_F2_in` |
+| Débit volumique F1 | `air.V_F1_m3h` — défaut **30 m³/h** → `C_F1` dérivé |
+| Débit volumique F2 | `air.V_F2_m3h` — défaut **150 m³/h** → `C_F2` dérivé |
+| Géométrie ailettes | `fin_geometry` — cellule 2×4 cm, p_f=2 mm, t_f=0,1 mm, S_t=20 mm, tôles ondulées |
+| h / area air | dérivés (`air_side_ht_from_geometry`) ; override manuel de `h` possible |
 
 | Sortie | Champ |
 |--------|--------|
