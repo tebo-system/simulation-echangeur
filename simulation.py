@@ -403,7 +403,7 @@ class FluidState:
 
 def make_fluid_state(
     fluid: str = DEFAULT_FLUID,
-    pressure_Pa: float = 1_800_000.0,
+    pressure_Pa: float = 1_600_000.0,
     T_ref_C: float = 80.0,
 ) -> FluidState:
     """Construit l'état fluide (CoolProp prioritaire, sinon table)."""
@@ -501,7 +501,7 @@ class RefrigerantInput:
     """Température d'entrée [°C]."""
     mass_flow: float = 0.003
     """Débit massique [kg/s]."""
-    pressure_Pa: float = 1_800_000.0
+    pressure_Pa: float = 1_600_000.0
     """Pression du circuit frigorigène [Pa] (uniforme)."""
 
 
@@ -1076,7 +1076,7 @@ def config_from_dict(data: dict) -> SimulationConfig:
             fluid=str(ref_d.get("fluid", DEFAULT_FLUID)),
             T_in=float(ref_d.get("T_in", 80.0)),
             mass_flow=float(ref_d.get("mass_flow", 0.003)),
-            pressure_Pa=float(ref_d.get("pressure_Pa", 1_800_000.0)),
+            pressure_Pa=float(ref_d.get("pressure_Pa", 1_600_000.0)),
         ),
         air=AirInput(
             T_F1_in=float(air_d.get("T_F1_in", -10.0)),

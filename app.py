@@ -67,7 +67,7 @@ def build_config_from_sidebar() -> SimulationConfig:
     )
     pressure_bar = st.sidebar.number_input(
         "Pression circuit [bar]",
-        value=18.0,
+        value=16.0,
         min_value=0.01,
         step=0.1,
         format="%.2f",
